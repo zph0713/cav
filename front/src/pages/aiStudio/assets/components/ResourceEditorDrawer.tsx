@@ -66,6 +66,10 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
   const detailsLocked = (!!resource?.source_character_id || resource?.origin === 'upload') && !resource?.details_editable && !openingDetails
   const imageBased = !resource?.details_editable && !openingDetails && (!!resource?.source_character_id || !!resource?.origin && resource.origin !== 'created')
   const [name, setName] = useState('')
+  // 演员「口述生成」：描述一段人 -> AI 填好设定字段
+  const [actorAiOpen, setActorAiOpen] = useState(false)
+  const [actorAiText, setActorAiText] = useState('')
+  const [actorAiBusy, setActorAiBusy] = useState(false)
   const [description, setDescription] = useState('')
   const [facts, setFacts] = useState<AssetFacts>({})
   const [visualStyle, setVisualStyle] = useState<'现实' | '动漫' | null>('现实')
@@ -471,6 +475,38 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
       target?.focus({ preventScroll: true })
     }))
   }
+  /** 口述 -> 演员设定字段（不落库，填进表单供修改） */
+  const draftActorFromText = async () => {
+    if (!actorAiText.trim()) return
+    setActorAiBusy(true)
+    try {
+      const resp = await fetch('/api/v1/studio/ai-assets/actor-draft', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ narrative: actorAiText.trim(), style_hint: style || '' }),
+      })
+      const body = await resp.json().catch(() => null)
+      if (!resp.ok) throw new Error(body?.message || body?.detail || `HTTP ${resp.status}`)
+      const f = body?.data?.fields || {}
+      if (f.name) setName(String(f.name))
+      if (f.supplementary_info) setDescription(String(f.supplementary_info))
+      setFacts(previous => ({
+        ...previous,
+        ...(f.gender ? { gender: String(f.gender) } : {}),
+        ...(f.age_appearance ? { age_appearance: String(f.age_appearance) } : {}),
+        ...(f.build ? { build: String(f.build) } : {}),
+        ...(f.facial_features ? { facial_features: String(f.facial_features) } : {}),
+        ...(f.skin_tone ? { skin_tone: String(f.skin_tone) } : {}),
+        ...(f.hair ? { hair: String(f.hair) } : {}),
+      }))
+      setActorAiOpen(false)
+    } catch (err: any) {
+      console.error('actor draft failed', err)
+      window.alert(String(err?.message || err))
+    } finally {
+      setActorAiBusy(false)
+    }
+  }
+
   const close = () => {
     if (page === 'publish') { setPage('editor'); return }
     if (page === 'adopt') { setPage('editor'); return }
@@ -481,9 +517,21 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
   }
   const settings = <div className="resource-editor-fields">
     <label>{uiText("名称")}<Input ref={nameInput} disabled={busy || generating || analysisBusy || loadFailed} aria-label={uiText("名称")} value={name} onChange={event => setName(event.target.value)} /></label>
+    {kind === 'actor' && !assetId && (
+      <Button size="small" onClick={() => setActorAiOpen(true)} disabled={busy || generating || analysisBusy || loadFailed}>
+        {uiText("口述生成演员设定")}
+      </Button>
+    )}
     {kind !== 'character' && <AssetFactsFields section={!assetId ? 'overview' : 'all'} type={kind} disabled={imageBased || busy || generating || analysisBusy || loadFailed} value={facts} onChange={setFacts} supplementaryInfo={description} />}
     <label>{kind === 'character' ? uiText("角色设定") : uiText("补充信息")}<Input.TextArea disabled={imageBased || busy || generating || analysisBusy || loadFailed} aria-label={kind === 'character' ? uiText("角色设定") : uiText("补充信息")} rows={4}
       maxLength={8000} value={description} onChange={event => setDescription(event.target.value)} /></label>
+    {kind === 'actor' && (
+      <Modal open={actorAiOpen} title={uiText("口述生成演员设定")} okText={uiText("生成并填入")} cancelText={uiText("取消")}
+        confirmLoading={actorAiBusy} onOk={draftActorFromText} onCancel={() => setActorAiOpen(false)}>
+        <Input.TextArea rows={6} value={actorAiText} onChange={e => setActorAiText(e.target.value)}
+          placeholder={uiText("例如：三十来岁的刑警，寸头，脸上有旧疤，眼神很凶但说话慢，常年穿深色夹克")} />
+      </Modal>
+    )}
     {resource && !imageBased && kind !== 'character' && <ResourceAnalysis kind={kind} id={resource.id} name={name} facts={facts} supplement={description} disabled={busy || generating}
       onApply={(nextFacts, nextDescription) => { setFacts(nextFacts); setDescription(nextDescription) }} onState={onAnalysisState} />}
     {!assetId && kind !== 'character' && <Collapse ghost items={[{ key: 'details', label: uiText("详细设定 · {{length}} 项已填写", { length: ASSET_FIELDS[kind].filter(field => !OVERVIEW_FIELDS[kind].includes(field.key) && facts[field.key]?.trim()).length }), children: <AssetFactsFields section="details" type={kind} disabled={imageBased || busy || generating || analysisBusy || loadFailed} value={facts} onChange={setFacts} supplementaryInfo={description} /> }]} />}

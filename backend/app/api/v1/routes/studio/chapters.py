@@ -108,6 +108,8 @@ async def create_chapter(
     )
     validate_explanations([item.model_dump() for item in body.source_explanations or []], body.raw_text)
     obj = await create_and_refresh(db, Chapter(**body.model_dump()))
+    # 依赖注入的 commit 在响应之后执行，会让"创建后立刻查询"读到旧快照；这里显式提交。
+    await db.commit()
     return created_response(ChapterRead.model_validate(obj))
 
 

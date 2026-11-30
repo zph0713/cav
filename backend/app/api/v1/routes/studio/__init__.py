@@ -13,6 +13,7 @@ from app.api.v1.routes.studio import (
     experiment_sessions,
     files,
     home,
+    ai_assets,
     generation_tasks,
     lab_chat,
     generation_prompts,
@@ -40,6 +41,7 @@ router.include_router(experiment_sessions.router, prefix="/experiment-sessions",
 router.include_router(files.router, prefix="/files", tags=["studio/files"])
 router.include_router(generation_prompts.router, prefix="/generation-prompts", tags=["studio/generation-prompts"])
 router.include_router(generation_tasks.router, prefix="/generation-tasks", tags=["studio/generation-tasks"])
+router.include_router(ai_assets.router, prefix="/ai-assets", tags=["studio/ai-assets"])
 
 router.include_router(generation_canvases.router, prefix="/generation-canvases", tags=["studio/generation-canvases"])
 router.include_router(home.router, prefix="/home", tags=["studio/home"])

@@ -15,6 +15,8 @@ import '../project-production.css'
 import '../../../directing/workspace.css'
 
 /** 章节表格负责章节管理和正文编辑，场次操作进入独立管理页。 */
+const labelOf = (key: string) => ({ character: '角色', scene: '场景', prop: '道具', costume: '服装' } as Record<string, string>)[key] || key
+
 export function ChaptersTab() {
   const { projectId = '' } = useParams()
   return <WorkspaceDrafts><ChaptersContent key={projectId} /></WorkspaceDrafts>
@@ -36,6 +38,7 @@ function ChaptersContent() {
   const [aiStyle, setAiStyle] = useState('')
   const [aiWords, setAiWords] = useState(1200)
   const [aiBusy, setAiBusy] = useState(false)
+  const [extracting, setExtracting] = useState<string>('')
   const editingId = params.get('edit') || undefined
   const root = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLElement | null>(null)
@@ -116,6 +119,30 @@ function ChaptersContent() {
         : `${chapterLocation(projectId)}&edit=${id}`)
     }
   }
+  /** 一键从原文抽取角色/场景/道具/服装并建到资产库。 */
+  const extractAssets = async (chapter: { id: string; title: string }) => {
+    setExtracting(chapter.id)
+    try {
+      const resp = await fetch(`/api/v1/studio/ai-assets/chapters/${encodeURIComponent(chapter.id)}/extract`, {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+      const body = await resp.json().catch(() => null)
+      if (!resp.ok) throw new Error(body?.message || body?.detail || `HTTP ${resp.status}`)
+      const counts = body?.data?.counts || {}
+      const skipped = (body?.data?.created || []).filter((item: any) => item.skipped).length
+      const summary = Object.entries(counts).map(([k, v]) => `${labelOf(k)} ${v}`).join(' · ')
+      message.success(uiText("已创建：{{summary}}{{skip}}", {
+        summary: summary || uiText("无新增"),
+        skip: skipped ? uiText("（跳过 {{n}} 条重复）", { n: skipped }) : '',
+      }))
+    } catch (err: any) {
+      message.error(uiText("提取失败：{{msg}}", { msg: String(err?.message || err) }))
+    } finally {
+      setExtracting('')
+    }
+  }
+
   /** 删除章节：有场次时二次确认并强制级联删除。 */
   const removeChapter = async (chapter: { id: string; title: string; sequenceCount?: number }) => {
     try {
@@ -209,6 +236,9 @@ function ChaptersContent() {
                 <Button type="link" data-chapter-workbench={chapter.id}
                   onClick={() => action.target === 'source' ? openAction(chapter) : openManagement(chapter.id)}>
                   {action.target === 'source' ? uiText("划分场次") : uiText("工作台管理")}
+                </Button>
+                <Button type="link" loading={extracting === chapter.id} onClick={() => extractAssets(chapter)}>
+                  {uiText("提取资产")}
                 </Button>
                 <Popconfirm
                   title={uiText("删除章节「{{title}}」？", { title: chapter.title })}

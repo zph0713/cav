@@ -158,6 +158,8 @@ async def create_entity(
     """解析分类请求，交由业务服务验证路径类别并处理实体。"""
     service = StudioEntitiesService(db)
     payload = await service.create_entity(entity_type=entity_type, body=body.model_dump(exclude_unset=True))
+    # 同 chapters：显式提交，避免"创建后立刻查询"读到旧快照
+    await db.commit()
     return created_response(payload)
 
 

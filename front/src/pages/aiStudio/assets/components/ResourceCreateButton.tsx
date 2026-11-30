@@ -1,6 +1,6 @@
 import { useUiText } from '../../../../uiText'
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { Alert, Button, ConfigProvider, Image, Input, Popover, Select, Tag, Upload, message, type UploadFile } from 'antd'
+import { Alert, Button, ConfigProvider, Image, Input, Modal, Popover, Select, Tag, Upload, message, type UploadFile } from 'antd'
 import { FileAddOutlined, ImportOutlined, InboxOutlined, UploadOutlined } from '@ant-design/icons'
 import { StudioEntitiesService, StudioFilesService, type ImageSourceRequest } from '../../../../services/generated'
 import { ResourceSelectionDrawer } from './ResourceSelectionDrawer'
@@ -20,6 +20,34 @@ export function ResourceCreateButton({ kind, projectId, onCreate, onCreated, onO
   const uiText = useUiText()
   const [choosing, setChoosing] = useState(false)
   const [imagesOpen, setImagesOpen] = useState(false)
+  const [aiOpen, setAiOpen] = useState(false)
+  const [aiText, setAiText] = useState('')
+  const [aiBusy, setAiBusy] = useState(false)
+  const draftActor = async () => {
+    if (!aiText.trim()) return
+    setAiBusy(true)
+    try {
+      const draft = await fetch(`${import.meta.env.VITE_API_BASE ?? ''}/api/v1/studio/ai-assets/actor-draft`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ narrative: aiText.trim() }),
+      }).then(async r => { const j = await r.json(); if (!r.ok) throw new Error(j?.message || j?.detail || `HTTP ${r.status}`); return j.data })
+      const fields = draft?.fields || {}
+      const body: Record<string, unknown> = {
+        id: crypto.randomUUID().replace(/-/g, ''), name: (fields.name || '新演员').slice(0, 64),
+        project_id: projectId, tags: fields.tags || [], style: draft?.style, visual_style: draft?.visual_style,
+        gender: fields.gender, age_appearance: fields.age_appearance, build: fields.build,
+        facial_features: fields.facial_features, skin_tone: fields.skin_tone, hair: fields.hair,
+        supplementary_info: fields.supplementary_info,
+      }
+      Object.keys(body).forEach(k => { if (body[k] === undefined || body[k] === '') delete body[k] })
+      const created = await fetch(`${import.meta.env.VITE_API_BASE ?? ''}/api/v1/studio/entities/actor`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      }).then(async r => { const j = await r.json(); if (!r.ok) throw new Error(j?.message || j?.detail || `HTTP ${r.status}`); return j.data })
+      setAiOpen(false); setAiText('')
+      message.success(uiText("已按口述创建演员，请补充基础照片"))
+      await onCreated(created.id)
+    } catch (error) { message.error(apiErrorMessage(error)) } finally { setAiBusy(false) }
+  }
   const trigger = useRef<HTMLSpanElement>(null)
   const choices = useRef<HTMLDivElement>(null)
   const close = () => { setImagesOpen(false); requestAnimationFrame(() => trigger.current?.querySelector('button')?.focus()) }
@@ -28,7 +56,14 @@ export function ResourceCreateButton({ kind, projectId, onCreate, onCreated, onO
   }}>
     <button onClick={() => { setChoosing(false); onCreate() }}><FileAddOutlined aria-hidden /><strong>{uiText("填写设定")}</strong><span>{uiText("填写对象信息并创建")}</span></button>
     <button onClick={() => { setChoosing(false); if (onOpenUploads) onOpenUploads(); else setImagesOpen(true) }}>{projectId && !projectUpload ? <ImportOutlined aria-hidden /> : <UploadOutlined aria-hidden />}<strong>{projectId && !projectUpload ? uiText("从资产库导入") : uiText("上传图片")}</strong><span>{projectId && !projectUpload ? uiText("创建独立项目副本") : uiText("以图片创建资源")}</span></button>
+    {kind === 'actor' && <button onClick={() => { setChoosing(false); setAiOpen(true) }}><ImportOutlined aria-hidden /><strong>{uiText("口述生成演员")}</strong><span>{uiText("说一段人物描述，AI 填好设定")}</span></button>}
   </div>}><span ref={trigger} onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); setChoosing(false); trigger.current?.querySelector('button')?.focus() } }}>{children}</span></Popover>
+    {kind === 'actor' && <Modal open={aiOpen} title={uiText("口述生成演员")} okText={uiText("生成并创建")} cancelText={uiText("取消")}
+      confirmLoading={aiBusy} onOk={() => void draftActor()} onCancel={() => setAiOpen(false)}>
+      <p>{uiText("说清楚长相、年龄、体型、气质和穿着，AI 会填好姓名与各项设定，创建后请补充基础照片。")}</p>
+      <Input.TextArea rows={6} value={aiText} onChange={e => setAiText(e.target.value)}
+        placeholder={uiText("例如：三十来岁的刑警，寸头，左眉有旧疤，眼神很凶但说话慢，常年穿深色夹克")} />
+    </Modal>}
     {imagesOpen && projectId && !projectUpload ? <LibraryImportDrawer kind={kind} projectId={projectId} onClose={close} onCreated={onCreated} /> : imagesOpen && <ResourceImageSourceDrawer kind={kind} projectId={projectId} projectUpload={projectUpload} initialName={initialName} onClose={close} onCreated={onCreated} />}
   </>
 }

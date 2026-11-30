@@ -334,7 +334,7 @@ export default function ModelsTab({ header }: { header: ReactNode }) {
           order: sortBy === 'updated' ? 'updated_at' : sortBy,
           isDesc: true,
           page: 1,
-          pageSize: 200,
+          pageSize: 100,
         })
         if (!data || !Array.isArray(data.items)) throw new Error('未返回模型列表')
         collected.push(...data.items)

@@ -40,11 +40,14 @@ EXTRACT_USER_TEMPLATE = """请输出如下结构的 JSON：
              "supplementary_info": "补充"}],
   "costumes": [{"name": "服装名", "costume_type": "类型", "structure": "款式层次",
                 "materials": "材质", "colors": "颜色", "patterns_accessories": "纹样与配饰",
-                "supplementary_info": "补充"}]
+                "supplementary_info": "补充"}],
+  "scenes_plan": [{"index": 1, "title": "场次标题（≤12字）", "summary": "一句话剧情",
+                   "characters": ["出场人物"], "location": "地点", "estimated_seconds": 30}]
 }
 规则：每类最多 8 条；人物名用原文里的名字；场景名要具体（如「废弃车站候车棚」）；
 道具只收会影响画面的关键物；服装按人物分别命名（如「林棠-湿透风衣」）。
 没有的类别给空数组。
+scenes_plan 是按"时间/地点/人物变化"切的成片场次，每场要能独立拍摄，最多 12 场。
 
 原文：
 {text}
@@ -57,7 +60,17 @@ class ExtractAssetsRequest(BaseModel):
         default_factory=lambda: ["character", "scene", "prop", "costume"],
         description="要抽取并创建的类别",
     )
+    with_scenes: bool = Field(True, description="同时用同一次调用给出场次划分建议")
     model_id: str | None = None
+
+
+class SceneSuggestion(BaseModel):
+    index: int
+    title: str
+    summary: str
+    characters: list[str] = []
+    location: str = ""
+    estimated_seconds: int = 30
 
 
 class CreatedItem(BaseModel):
@@ -72,6 +85,7 @@ class ExtractAssetsResponse(BaseModel):
     model_name: str
     created: list[CreatedItem]
     counts: dict[str, int]
+    scenes: list[SceneSuggestion] = []
 
 
 class ActorDraftRequest(BaseModel):
@@ -195,7 +209,22 @@ async def extract_chapter_assets(
                                        id=str((result or {}).get("id") or "")))
             counts[entity_type] = counts.get(entity_type, 0) + 1
     await db.commit()
-    return success_response(ExtractAssetsResponse(model_name=model_name, created=created, counts=counts))
+
+    suggestions: list[SceneSuggestion] = []
+    if body.with_scenes:
+        for i, item in enumerate((data.get("scenes_plan") or [])[:12], start=1):
+            if not isinstance(item, dict):
+                continue
+            suggestions.append(SceneSuggestion(
+                index=int(item.get("index") or i),
+                title=str(item.get("title") or f"场次 {i}")[:40],
+                summary=str(item.get("summary") or ""),
+                characters=[str(c) for c in (item.get("characters") or [])][:12],
+                location=str(item.get("location") or ""),
+                estimated_seconds=max(10, min(180, int(item.get("estimated_seconds") or 30))),
+            ))
+    return success_response(ExtractAssetsResponse(
+        model_name=model_name, created=created, counts=counts, scenes=suggestions))
 
 
 ACTOR_SYSTEM = (

@@ -39,6 +39,7 @@ function ChaptersContent() {
   const [aiWords, setAiWords] = useState(1200)
   const [aiBusy, setAiBusy] = useState(false)
   const [extracting, setExtracting] = useState<string>('')
+  const [scenePlan, setScenePlan] = useState<{ chapterId: string; chapterTitle: string; scenes: any[] } | null>(null)
   const editingId = params.get('edit') || undefined
   const root = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLElement | null>(null)
@@ -136,6 +137,8 @@ function ChaptersContent() {
         summary: summary || uiText("无新增"),
         skip: skipped ? uiText("（跳过 {{n}} 条重复）", { n: skipped }) : '',
       }))
+      const scenes = body?.data?.scenes || []
+      if (scenes.length) setScenePlan({ chapterId: chapter.id, chapterTitle: chapter.title, scenes })
     } catch (err: any) {
       message.error(uiText("提取失败：{{msg}}", { msg: String(err?.message || err) }))
     } finally {
@@ -254,6 +257,27 @@ function ChaptersContent() {
             } },
           ]} />}
     </div>
+    <Modal
+      open={!!scenePlan}
+      title={uiText("场次划分建议 · {{title}}", { title: scenePlan?.chapterTitle || '' })}
+      okText={uiText("去划分场次")}
+      cancelText={uiText("稍后")}
+      width={720}
+      onOk={() => { if (scenePlan) { const id = scenePlan.chapterId; setScenePlan(null); navigate(workbenchManagementLocation(projectId, id, undefined, 'division')) } }}
+      onCancel={() => setScenePlan(null)}
+    >
+      <Table size="small" rowKey="index" pagination={false} dataSource={scenePlan?.scenes || []} columns={[
+        { title: '#', dataIndex: 'index', width: 46 },
+        { title: uiText("场次"), dataIndex: 'title', width: 150 },
+        { title: uiText("剧情"), dataIndex: 'summary', ellipsis: true },
+        { title: uiText("人物"), dataIndex: 'characters', width: 150, render: (v: string[]) => (v || []).join('、') },
+        { title: uiText("地点"), dataIndex: 'location', width: 130 },
+        { title: uiText("秒"), dataIndex: 'estimated_seconds', width: 56 },
+      ]} />
+      <Typography.Paragraph type="secondary" style={{ marginTop: 8 }}>
+        {uiText("AI 只是给建议；点「去划分场次」在划分页里确认后才会真正生成场次。")}
+      </Typography.Paragraph>
+    </Modal>
     <Modal
       open={aiOpen}
       title={uiText("AI 起草章节")}

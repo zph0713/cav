@@ -517,7 +517,7 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
   }
   const settings = <div className="resource-editor-fields">
     <label>{uiText("名称")}<Input ref={nameInput} disabled={busy || generating || analysisBusy || loadFailed} aria-label={uiText("名称")} value={name} onChange={event => setName(event.target.value)} /></label>
-    {kind === 'actor' && !assetId && (
+    {kind === 'actor' && (
       <Button size="small" onClick={() => setActorAiOpen(true)} disabled={busy || generating || analysisBusy || loadFailed}>
         {uiText("口述生成演员设定")}
       </Button>

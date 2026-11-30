@@ -31,6 +31,7 @@ class StructuredAssetMixin:
     references: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list)
     library_copy_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
+
     supplementary_info: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="补充信息")
 
     @hybrid_property
@@ -282,6 +283,8 @@ class Character(Base, TimestampMixin):
 
     references: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list)
     library_copy_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    actor_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True,
+                                                 comment="关联演员 ID：出图时提供面部/身材/气质基准")
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="角色 ID")
     project_id: Mapped[str] = mapped_column(

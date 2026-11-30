@@ -149,6 +149,40 @@ async def resolve_source_options(db, entity_type, asset, options):
         "style": options.style or style, "visual_style": options.visual_style or visual_style})
 
 
+def _description_with_actor(asset: Any, actor: Any) -> str:
+    """角色的提示词 = 演员的面部/身材/气质基准 + 角色在剧中的定义。"""
+    base = "" if getattr(asset, "source_character_id", None) and not asset.details_editable else (asset.description or "")
+    if actor is None:
+        return base
+    block = _actor_block(actor)
+    return (block + "\n角色在剧中的定义：" + base.strip()) if base.strip() else block
+
+
+def _actor_block(actor: Any) -> str:
+    """把演员的档案设定拼成一段"面部/身材/气质基准"，供角色出图使用。"""
+    rows = [
+        ("性别", actor.gender), ("外观年龄", actor.age_appearance), ("体型", actor.build),
+        ("五官", actor.facial_features), ("肤色", actor.skin_tone), ("发型", actor.hair),
+    ]
+    parts = [f"{label}：{getattr(value, 'value', value)}" for label, value in rows if getattr(value, 'value', value)]
+    if (actor.supplementary_info or "").strip():
+        parts.append("气质与个性：" + actor.supplementary_info.strip())
+    if not parts:
+        return ""
+    return "演员基础基准（面部与身材必须与该演员一致）：" + "；".join(parts) + "。"
+
+
+async def _actor_reference_images(db, actor_id: str) -> list[dict]:
+    """演员的全部照片（有文件的主图与各视角），按主图优先排序。"""
+    from app.services.studio.entity_specs import entity_spec  # pylint: disable=import-outside-toplevel
+    spec = entity_spec("actor")
+    rows = (await db.execute(select(spec.image_model).where(
+        getattr(spec.image_model, spec.id_field) == actor_id,
+        spec.image_model.file_id.is_not(None),
+    ).order_by(spec.image_model.is_primary.desc(), spec.image_model.id))).scalars().all()
+    return [{"file_id": row.file_id, "role": "identity"} for row in rows]
+
+
 async def build_resource_image_base_draft(db, *, entity_type, entity_id, image_id, options=None):
     """五类对象均使用自身设定与明确参考，不读取来源对象的文字或组合。"""
     from app.services.studio.entity_specs import entity_spec
@@ -165,6 +199,19 @@ async def build_resource_image_base_draft(db, *, entity_type, entity_id, image_i
         slot, _ = await validate_asset_image_and_relation_type(db, asset_type=entity_type,
                                                              asset_id=entity_id, image_id=image_id)
         image = await db.get(spec.image_model, slot)
+    actor = None
+    if entity_type == "character" and getattr(asset, "actor_id", None):
+        from app.models.studio import Actor  # pylint: disable=import-outside-toplevel
+        actor = await db.get(Actor, asset.actor_id)
+    if entity_type == "actor":
+        # 演员必须先有基础照片：之后的所有生成都以这张脸和身材为基准
+        from app.services.studio.entity_specs import entity_spec as _spec  # pylint: disable=import-outside-toplevel
+        _actor_spec = _spec("actor")
+        has_photo = await db.scalar(select(_actor_spec.image_model.id).where(
+            getattr(_actor_spec.image_model, _actor_spec.id_field) == entity_id,
+            _actor_spec.image_model.file_id.is_not(None)).limit(1))
+        if has_photo is None:
+            raise HTTPException(409, "请先为演员上传或生成一张基础照片，后续生成会以它为面部与身材基准")
     options = await resolve_source_options(db, entity_type, asset, _resolve_edit_options(options or AssetPromptOptions(), image))
     references = options.references
     if options.mode == "edit" and not image.file_id:
@@ -177,11 +224,13 @@ async def build_resource_image_base_draft(db, *, entity_type, entity_id, image_i
             raise HTTPException(422, "局部修改必须继承当前对象源图片的视角")
     if references is None:
         references = [AssetPromptReference.model_validate(value) for value in asset.references]
+    if actor is not None and not references:
+        references = [AssetPromptReference.model_validate(value) for value in await _actor_reference_images(db, actor.id)]
     await validate_resource_references(db, entity_type, asset.project_id,
         [reference.model_dump(exclude_none=True) for reference in references])
     refs, instruction = await resolve_prompt_references(db, references)
     prompt, template_id, template_version, variables = await _build_asset_prompt(
-        db, relation_type=f"{entity_type}_image", name=asset.name, description="" if getattr(asset, "source_character_id", None) and not asset.details_editable else asset.description,
+        db, relation_type=f"{entity_type}_image", name=asset.name, description=_description_with_actor(asset, actor),
         tags=getattr(asset, "tags", None), visual_style=options.visual_style or asset.visual_style, style=options.style or asset.style,
         image_row=image, template_id=getattr(asset, "prompt_template_id", None),
         reference_instruction=instruction, options=options,

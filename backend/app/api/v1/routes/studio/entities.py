@@ -230,6 +230,7 @@ async def create_entity_image(
 ) -> ApiResponse[dict[str, Any]]:
     service = StudioEntitiesService(db)
     payload = await service.create_entity_image(entity_type=entity_type, entity_id=entity_id, body=body)
+    await db.commit()  # 建槽位后前端会立刻渲染/生成，必须提交完再返回
     return created_response(payload)
 
 

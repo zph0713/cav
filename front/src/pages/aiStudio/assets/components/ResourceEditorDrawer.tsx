@@ -64,6 +64,17 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
   const [openingDetails, setOpeningDetails] = useState(false)
   const openingUnsaved = openingDetails && !resource?.details_editable
   const detailsLocked = (!!resource?.source_character_id || resource?.origin === 'upload') && !resource?.details_editable && !openingDetails
+  const [actorId, setActorId] = useState<string | undefined>(undefined)
+  const [actorOptions, setActorOptions] = useState<{ value: string; label: string }[]>([])
+  useEffect(() => {
+    if (kind !== 'character') return
+    let alive = true
+    fetch(`${import.meta.env.VITE_API_BASE ?? ''}/api/v1/studio/entities/actor?page=1&page_size=200`, { headers: { Accept: 'application/json' } })
+      .then(r => r.json())
+      .then(j => { if (alive) setActorOptions((j?.data?.items || []).map((a: any) => ({ value: a.id, label: a.name }))) })
+      .catch(() => undefined)
+    return () => { alive = false }
+  }, [kind])
   const imageBased = !resource?.details_editable && !openingDetails && (!!resource?.source_character_id || !!resource?.origin && resource.origin !== 'created')
   const [name, setName] = useState('')
   // 演员「口述生成」：描述一段人 -> AI 填好设定字段
@@ -154,7 +165,7 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
   const title = resource?.name ?? (assetId ? uiText("{{label}}详情", { label: uiText(labels[kind]) }) : uiText("新建{{label}}", { label: uiText(labels[kind]) }))
   // 当前 rc-drawer 版本不透传 aria-label，给实际 dialog 补齐可访问名称。
   useEffect(() => { document.getElementById(drawerId)?.setAttribute('aria-label', title) }, [drawerId, title])
-  const payload = useMemo(() => imageBased ? { name: name.trim() } : ({ name: name.trim(), ...(kind === 'character' ? { description } : { ...facts, supplementary_info: description }),
+  const payload = useMemo(() => imageBased ? { name: name.trim() } : ({ name: name.trim(), ...(kind === 'character' ? { description, actor_id: actorId ?? null } : { ...facts, supplementary_info: description }),
     visual_style: visualStyle, style, references }), [name, description, facts, visualStyle, style, kind, references, imageBased])
   useEffect(() => {
     if (!open || page !== 'generation' || !showPreview) return
@@ -299,6 +310,7 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
       if (!baseline) return
       const saved = JSON.parse(baseline)
       if (imageBased) { setName(saved.name); return }
+      setActorId(saved.actor_id ?? undefined)
       setName(saved.name); setDescription(kind === 'character' ? saved.description : saved.supplementary_info)
       setFacts(kind === 'character' ? {} : pickAssetFacts(kind, saved)); setReferences(saved.references ?? [])
       setVisualStyle(saved.visual_style); setStyle(saved.style)
@@ -523,6 +535,11 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
       </Button>
     )}
     {kind !== 'character' && <AssetFactsFields section={!assetId ? 'overview' : 'all'} type={kind} disabled={imageBased || busy || generating || analysisBusy || loadFailed} value={facts} onChange={setFacts} supplementaryInfo={description} />}
+    {kind === 'character' && (
+      <label>{uiText("关联演员")}<Select allowClear showSearch optionFilterProp="label" disabled={imageBased || busy || generating}
+        aria-label={uiText("关联演员")} value={actorId} onChange={setActorId} options={actorOptions}
+        placeholder={uiText("选择后，角色出图将以该演员的照片与设定为面部/身材基准")} /></label>
+    )}
     <label>{kind === 'character' ? uiText("角色设定") : uiText("补充信息")}<Input.TextArea disabled={imageBased || busy || generating || analysisBusy || loadFailed} aria-label={kind === 'character' ? uiText("角色设定") : uiText("补充信息")} rows={4}
       maxLength={8000} value={description} onChange={event => setDescription(event.target.value)} /></label>
     {kind === 'actor' && (

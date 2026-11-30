@@ -1,6 +1,6 @@
 import { useUiText } from '../../../../../uiText'
 import { useEffect, useRef, useState } from 'react'
-import { Alert, Button, Empty, Input, Space, Table } from 'antd'
+import { Alert, Button, Empty, Input, InputNumber, Modal, Popconfirm, Space, Table, Typography, message } from 'antd'
 import { PlusOutlined } from '@ant-design/icons'
 import { flushSync } from 'react-dom'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
@@ -30,6 +30,12 @@ function ChaptersContent() {
   const [query, setQuery] = useState(() => readChapterBrowse(projectId).query || '')
   const { chapters, loading, total, totalKnown, error, refresh } = useChapters(projectId, { page, pageSize: 10, query })
   const [creating, setCreating] = useState(false)
+  // AI 起草：主题 -> 大语言模型出原文 -> 直接建章节
+  const [aiOpen, setAiOpen] = useState(false)
+  const [aiTopic, setAiTopic] = useState('')
+  const [aiStyle, setAiStyle] = useState('')
+  const [aiWords, setAiWords] = useState(1200)
+  const [aiBusy, setAiBusy] = useState(false)
   const editingId = params.get('edit') || undefined
   const root = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLElement | null>(null)
@@ -110,6 +116,54 @@ function ChaptersContent() {
         : `${chapterLocation(projectId)}&edit=${id}`)
     }
   }
+  /** 删除章节：有场次时二次确认并强制级联删除。 */
+  const removeChapter = async (chapter: { id: string; title: string; sequenceCount?: number }) => {
+    try {
+      const force = (chapter.sequenceCount || 0) > 0
+      const resp = await fetch(`/api/v1/studio/chapters/${encodeURIComponent(chapter.id)}?force=${force}`,
+        { method: 'DELETE', credentials: 'same-origin' })
+      if (!resp.ok) {
+        const body = await resp.json().catch(() => null)
+        throw new Error(body?.message || body?.detail || `HTTP ${resp.status}`)
+      }
+      message.success(uiText("已删除章节"))
+      void refresh()
+    } catch (err: any) {
+      message.error(uiText("删除失败：{{msg}}", { msg: String(err?.message || err) }))
+    }
+  }
+
+  /** AI 起草：拿主题让大语言模型写原文，然后直接建章节并进入场次划分。 */
+  const createWithAi = async () => {
+    if (!aiTopic.trim()) { message.warning(uiText("先写一个主题或梗概")); return }
+    setAiBusy(true)
+    try {
+      const resp = await fetch('/api/v1/studio/chapters/ai-draft', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ topic: aiTopic.trim(), style: aiStyle.trim(), target_words: aiWords }),
+      })
+      const body = await resp.json().catch(() => null)
+      if (!resp.ok) throw new Error(body?.message || body?.detail || `HTTP ${resp.status}`)
+      const text: string = body?.data?.text || ''
+      if (!text) throw new Error(uiText("模型没有返回内容"))
+      const last = await StudioChaptersService.listChaptersApiV1StudioChaptersGet({ projectId, page: 1, pageSize: 1, order: 'index', isDesc: true })
+      const id = newId('c')
+      const title = (aiTopic.trim().slice(0, 18) || uiText("未命名章节"))
+      await StudioChaptersService.createChapterApiV1StudioChaptersPost({ requestBody: {
+        id, project_id: projectId, index: (last.data?.items[0]?.index || 0) + 1,
+        title, raw_text: text, condensed_text: '', summary: '', status: 'draft',
+      } })
+      message.success(uiText("已生成章节原文（{{n}} 字）", { n: text.length }))
+      setAiOpen(false); setAiTopic(''); setAiStyle('')
+      void refresh()
+      navigate(workbenchManagementLocation(projectId, id, undefined, 'division'))
+    } catch (err: any) {
+      message.error(uiText("生成失败：{{msg}}", { msg: String(err?.message || err) }))
+    } finally {
+      setAiBusy(false)
+    }
+  }
+
   const changePage = (nextPage: number, nextQuery = query) => {
     saveChapterBrowse(projectId, '', { page: nextPage, query: nextQuery, top: 0 })
     setPage(nextPage); setQuery(nextQuery)
@@ -122,7 +176,10 @@ function ChaptersContent() {
         <Input.Search data-chapter-search aria-label={uiText("搜索章节")} placeholder={uiText("搜索章节标题或摘要")} allowClear value={query}
           onChange={event => changePage(1, event.target.value)} />
       </div>
-      <Button type="primary" icon={<PlusOutlined />} onClick={event => { trigger.current = event.currentTarget; setCreating(true) }}>{uiText("新建章节")}</Button>
+      <Space>
+        <Button onClick={() => setAiOpen(true)}>{uiText("AI 起草章节")}</Button>
+        <Button type="primary" icon={<PlusOutlined />} onClick={event => { trigger.current = event.currentTarget; setCreating(true) }}>{uiText("新建章节")}</Button>
+      </Space>
     </ProjectContentToolbar>
     <div className="project-production-surface">
       {showOffPageChapter && <Alert type="info" message={uiText("返回章节：{{title}}", { title: showOffPageChapter.title })} action={<Space wrap>
@@ -153,10 +210,41 @@ function ChaptersContent() {
                   onClick={() => action.target === 'source' ? openAction(chapter) : openManagement(chapter.id)}>
                   {action.target === 'source' ? uiText("划分场次") : uiText("工作台管理")}
                 </Button>
+                <Popconfirm
+                  title={uiText("删除章节「{{title}}」？", { title: chapter.title })}
+                  description={(chapter.sequenceCount || 0) > 0
+                    ? uiText("该章节有 {{n}} 个场次，将连同场次一起删除，不可恢复", { n: chapter.sequenceCount })
+                    : uiText("删除后不可恢复")}
+                  okText={uiText("删除")} cancelText={uiText("取消")} okButtonProps={{ danger: true }}
+                  onConfirm={() => removeChapter(chapter)}
+                >
+                  <Button type="link" danger>{uiText("删除")}</Button>
+                </Popconfirm>
               </Space>
             } },
           ]} />}
     </div>
+    <Modal
+      open={aiOpen}
+      title={uiText("AI 起草章节")}
+      okText={uiText("生成并创建")}
+      cancelText={uiText("取消")}
+      confirmLoading={aiBusy}
+      onOk={createWithAi}
+      onCancel={() => setAiOpen(false)}
+    >
+      <Space direction="vertical" style={{ width: '100%' }}>
+        <Typography.Text type="secondary">
+          {uiText("说出主题或梗概，大语言模型会写出原文；生成后自动建章并进入场次划分。")}
+        </Typography.Text>
+        <Input.TextArea rows={4} value={aiTopic} onChange={e => setAiTopic(e.target.value)}
+          placeholder={uiText("例如：暴雨夜，女主在车站等一个不会来的人，却等到了十年前失踪的哥哥")} />
+        <Space>
+          <Input value={aiStyle} onChange={e => setAiStyle(e.target.value)} placeholder={uiText("风格（可选）：都市悬疑 / 古装 / 治愈")} style={{ width: 320 }} />
+          <InputNumber min={300} max={6000} step={200} value={aiWords} onChange={v => setAiWords(Number(v) || 1200)} addonAfter={uiText("字")} />
+        </Space>
+      </Space>
+    </Modal>
     {editingId && <ChapterRawTextEditorDrawer key={editingId} open chapterId={editingId} projectId={projectId} onClose={closeEditor}
       onReviewSequences={() => navigate(workbenchManagementLocation(projectId, editingId, undefined, 'division'), { replace: true })}
       onSaved={() => void refresh()} />}

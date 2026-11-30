@@ -1,0 +1,10 @@
+{{ $hero := site.Data.homepage.hero }}
+<section class="jf-hero" aria-labelledby="home-title">
+  <div class="jf-kicker">AI Short Drama Studio</div>
+  <h1 id="home-title">{{ $hero.title }}</h1>
+  <p class="jf-lead">{{ $hero.subtitle }}</p>
+  <div class="jf-actions">
+    <a class="jf-btn jf-btn-primary" href="{{ "docs/getting-started/installation/" | relURL }}">开始部署</a>
+    <a class="jf-btn jf-btn-secondary" href="#product-preview">探索产品 <span aria-hidden="true">↓</span></a>
+  </div>
+</section>

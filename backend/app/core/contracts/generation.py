@@ -1,0 +1,173 @@
+"""统一生成编排的外部请求、内部命令与冻结快照契约。"""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.core.contracts.asset_prompts import AssetPromptAudit, AssetPromptReference
+from app.core.contracts.media import ImageMediaInput, VideoMediaInput
+from app.core.contracts.text_generation import ScriptOperationInput, TextChatInput
+
+
+class GenerationModality(str, Enum):
+    """生成结果的模态。"""
+
+    text = "text"
+    image = "image"
+    video = "video"
+
+
+class GenerationDelivery(str, Enum):
+    """调用方接收生成结果的固定交付协议。"""
+
+    inline = "inline"
+    streaming = "streaming"
+    async_polling = "async_polling"
+
+
+class GenerationTargetKind(str, Enum):
+    """受信任业务目标的封闭集合。"""
+
+    canvas_node = "canvas_node"
+    experiment_session = "experiment_session"
+    asset_image_slot = "asset_image_slot"
+    directing_unit = "directing_unit"
+    directing_image = "directing_image"
+    script_processing = "script_processing"
+
+
+class GenerationOperation(str, Enum):
+    """由路由 Binder 派生的生成 operation。"""
+
+    text_chat = "text_chat"
+    text_agent = "text_agent"
+    image_generation = "image_generation"
+    video_generation = "video_generation"
+
+
+class GenerationTarget(BaseModel):
+    """仅内部命令使用的可信业务目标。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: GenerationTargetKind
+    entity_id: str = Field(min_length=1)
+    slot_id: str | None = None
+    asset_type: Literal["actor", "character", "scene", "prop", "costume"] | None = None
+
+    @model_validator(mode="after")
+    def require_asset_type(self) -> "GenerationTarget":
+        """资产槽位必须保留路径类别，不能用不同表中可能重复的数字 ID 猜测。"""
+        if self.kind == GenerationTargetKind.asset_image_slot and self.asset_type is None:
+            raise ValueError("asset image target requires asset_type")
+        return self
+
+
+class ImageGenerationOperationInput(BaseModel):
+    """图片 operation 的可执行参数，不承载媒体 URL 或业务目标。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["image_generation"] = "image_generation"
+    target_ratio: str | None = None
+    resolution_profile: str | None = None
+    count: int = Field(default=1, ge=1, le=10)
+    size: str | None = None
+    seed: int | None = None
+    watermark: bool | None = None
+    save_as_candidate: bool = Field(False, description="资产图仅保存候选结果，不自动替换槽位")
+
+
+class VideoGenerationOperationInput(BaseModel):
+    """视频 operation 的可执行参数，不承载媒体 URL 或业务目标。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["video_generation"] = "video_generation"
+    ratio: str
+    seconds: int | None = Field(default=None, ge=1)
+    resolution: str | None = Field(default=None, min_length=1, max_length=20)
+    audio: bool | None = None
+    seed: int | None = None
+
+
+TypedOperationInput = Annotated[
+    TextChatInput | ScriptOperationInput | ImageGenerationOperationInput | VideoGenerationOperationInput,
+    Field(discriminator="kind"),
+]
+
+
+class GenerationSubmitRequest(BaseModel):
+    """业务路由接收的请求；目标、模态、operation 与 delivery 由路径决定。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model_id: str | None = None
+    execution_prompt: str | None = None
+    media: ImageMediaInput | VideoMediaInput | None = None
+    render_id: str | None = None
+    asset_prompt_audit: AssetPromptAudit | None = None
+    asset_references: list[AssetPromptReference] | None = None
+    operation_input: TypedOperationInput
+
+    @model_validator(mode="after")
+    def require_prompt_for_prompt_operations(self) -> "GenerationSubmitRequest":
+        """单提示词 operation 必须显式冻结最终提示词，聊天与 Agent 不使用伪 prompt。"""
+        if isinstance(self.operation_input, (ImageGenerationOperationInput, VideoGenerationOperationInput)):
+            has_video_media = isinstance(self.operation_input, VideoGenerationOperationInput) and isinstance(self.media, VideoMediaInput) and bool(self.media.frames.first or self.media.frames.last or self.media.frames.keys or self.media.subjects)
+            if not (self.execution_prompt or '').strip() and not has_video_media:
+                raise ValueError("execution_prompt is required for image and video generation")
+        if self.asset_prompt_audit is not None:
+            audit = self.asset_prompt_audit
+            references = self.media.references if isinstance(self.media, ImageMediaInput) else []
+            if self.execution_prompt != audit.execution_prompt or [ref.file_id for ref in references] != audit.reference_file_ids:
+                raise ValueError("资产预览与提交的提示词或参考图不一致，请更新预览")
+        return self
+
+
+class GenerationCommand(BaseModel):
+    """Binder 交给 Submitter 的完整内部命令。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    modality: GenerationModality
+    operation: GenerationOperation
+    delivery: GenerationDelivery
+    target: GenerationTarget
+    request: GenerationSubmitRequest
+
+
+class FrozenGenerationConfig(BaseModel):
+    """服务端私有执行配置；媒体任务及画布运行固定使用，不进入公开 DTO。"""
+    model_config = ConfigDict(extra="forbid")
+    model_name: str = Field(min_length=1)
+    model_params: dict = Field(default_factory=dict)
+    capability_profile: dict | None = Field(default=None, exclude_if=lambda value: value is None)
+    provider_id: str = Field(min_length=1)
+    provider_key: str = Field(min_length=1)
+    api_key: str = Field(min_length=1, repr=False)
+    base_url: str | None
+
+
+class ResolvedGenerationSnapshot(BaseModel):
+    """Entity Gate 生成的异步任务参数快照。
+
+    媒体任务在受理时补齐服务端私有 execution_config，执行与轮询均使用它。
+    画布沿用整次运行受理时已固定的配置；其他文本任务保持原执行语义。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    model_id: str
+    canonical_target: GenerationTarget
+    execution_config: FrozenGenerationConfig | None = Field(default=None, repr=False)
+    expected_version_id: int | None = Field(default=None, ge=1)
+    prompt_revision_id: str | None = None
+    media: ImageMediaInput | VideoMediaInput | None = None
+    operation_input: TypedOperationInput
+    execution_prompt: str | None = None
+    asset_prompt_audit: AssetPromptAudit | None = None
+    asset_references: list[AssetPromptReference] | None = None

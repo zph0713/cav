@@ -1,0 +1,158 @@
+{
+  "_meta": {
+    "说明": "模型配方注册表：一个配方 = 底模 + LoRA 组合 + 采样参数，对外表现为一个可选模型",
+    "维护方式": "改这个文件后调用 POST /v1/reload 或重启 comfy-gateway 容器"
+  },
+  "recipes": [
+    {
+      "id": "anime-xl",
+      "category": "image",
+      "label": "动漫角色图 · NoobAI-XL",
+      "base": {
+        "type": "checkpoint",
+        "name": "noobaiXLNAIXL_vPred10Version.safetensors"
+      },
+      "loras": [],
+      "prompt_prefix": "masterpiece, best quality, anime screencap, ",
+      "sampling": {
+        "steps": 26,
+        "cfg": 6.5,
+        "sampler": "dpmpp_2m",
+        "scheduler": "karras"
+      },
+      "sizes": {
+        "9:16": [
+          704,
+          1280
+        ],
+        "16:9": [
+          1280,
+          704
+        ],
+        "1:1": [
+          1024,
+          1024
+        ]
+      },
+      "v_pred": true,
+      "negative": "nsfw, nude, naked, nipples, topless, explicit, cleavage, underwear, lingerie, watermark, text, logo, signature, chinese characters, seal, stamp, lowres, worst quality, low quality, bad anatomy, bad hands, extra fingers, blurry, jpeg artifacts, deformed, cropped, out of frame"
+    },
+    {
+      "id": "anime-xl-char",
+      "category": "image",
+      "label": "动漫角色设定图 · NoobAI-XL + 角色设计 LoRA",
+      "base": {
+        "type": "checkpoint",
+        "name": "noobaiXLNAIXL_vPred10Version.safetensors"
+      },
+      "loras": [
+        {
+          "name": "CharacterDesign-IZT-V1.safetensors",
+          "strength": 0.3
+        },
+        {
+          "name": "add-detail-xl.safetensors",
+          "strength": 0.25
+        }
+      ],
+      "prompt_prefix": "masterpiece, best quality, anime style, ",
+      "sampling": {
+        "steps": 26,
+        "cfg": 6.5,
+        "sampler": "dpmpp_2m",
+        "scheduler": "karras"
+      },
+      "sizes": {
+        "9:16": [
+          704,
+          1280
+        ],
+        "16:9": [
+          1280,
+          704
+        ],
+        "1:1": [
+          1024,
+          1024
+        ]
+      },
+      "v_pred": true,
+      "negative": "nsfw, nude, naked, nipples, topless, explicit, cleavage, underwear, lingerie, watermark, text, logo, signature, chinese characters, seal, stamp, lowres, worst quality, low quality, bad anatomy, bad hands, extra fingers, blurry, jpeg artifacts, deformed, cropped, out of frame"
+    },
+    {
+      "id": "real-sdxl",
+      "category": "image",
+      "label": "写实底图 · SDXL",
+      "base": {
+        "type": "checkpoint",
+        "name": "SDXL.safetensors"
+      },
+      "loras": [
+        {
+          "name": "add-detail-xl.safetensors",
+          "strength": 0.3
+        }
+      ],
+      "prompt_prefix": "cinematic film still, photorealistic, natural skin texture, ",
+      "sampling": {
+        "steps": 30,
+        "cfg": 6.5,
+        "sampler": "dpmpp_2m",
+        "scheduler": "karras"
+      },
+      "sizes": {
+        "9:16": [
+          704,
+          1280
+        ],
+        "16:9": [
+          1280,
+          704
+        ],
+        "1:1": [
+          1024,
+          1024
+        ]
+      },
+      "negative": "nsfw, nude, naked, nipples, topless, explicit, cleavage, watermark, text, logo, signature, chinese characters, seal, stamp, cartoon, anime, 3d render, cgi, plastic skin, lowres, worst quality, bad anatomy, bad hands, extra fingers, blurry, deformed"
+    },
+    {
+      "id": "wan22-i2v",
+      "category": "video",
+      "label": "图生视频 · Wan2.2 I2V（4 步加速）",
+      "base": {
+        "type": "unet_pair",
+        "high": "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
+        "low": "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors"
+      },
+      "loras": [
+        {
+          "name": "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+          "strength": 1.0,
+          "stage": "high"
+        },
+        {
+          "name": "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+          "strength": 1.0,
+          "stage": "low"
+        }
+      ],
+      "sampling": {
+        "steps": 4,
+        "cfg": 1.0,
+        "shift": 5,
+        "fps": 16
+      },
+      "sizes": {
+        "9:16": [
+          704,
+          1280
+        ],
+        "16:9": [
+          1280,
+          704
+        ]
+      }
+    }
+  ]
+}

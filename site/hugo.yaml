@@ -1,0 +1,81 @@
+baseURL: "/"
+languageCode: "zh-cn"
+title: "Jellyfish AI 短剧工厂"
+defaultContentLanguage: "zh"
+hasCJKLanguage: true
+enableRobotsTXT: true
+
+module:
+  imports:
+    - path: github.com/imfing/hextra
+
+markup:
+  goldmark:
+    renderer:
+      unsafe: true
+  highlight:
+    noClasses: false
+
+outputs:
+  home:
+    - HTML
+    - RSS
+  page:
+    - HTML
+  section:
+    - HTML
+    - RSS
+
+menu:
+  main:
+    - name: 首页
+      pageRef: /
+      weight: 1
+    - name: 产品
+      pageRef: /product
+      weight: 2
+    - name: 文档
+      pageRef: /docs
+      weight: 3
+    - name: 发布日志
+      pageRef: /release-notes
+      weight: 4
+    - name: GitHub
+      url: "https://github.com/Forget-C/Jellyfish"
+      weight: 5
+      params:
+        icon: github
+
+params:
+  description: "组织章节原文、场次参考和分镜画面，试验文本、图片与视频生成的 AI 短剧创作工作台。"
+  keywords:
+    - AI短剧
+    - AI短剧工厂
+    - 短剧生产
+    - 分镜编辑
+    - AI视频生成
+    - Jellyfish
+  images:
+    - /images/og-default.svg
+  search:
+    enable: false
+  navbar:
+    displayTitle: true
+    displayLogo: true
+    logo:
+      path: images/logo.svg
+      width: 40
+      height: 40
+    width: wide
+  page:
+    width: wide
+  footer:
+    displayCopyright: true
+    displayPoweredBy: false
+    width: wide
+  theme:
+    default: system
+    displayToggle: true
+  social:
+    github: "https://github.com/Forget-C/Jellyfish"
+    x: "@ForgetCTeam"

@@ -1,0 +1,1073 @@
+"""独立异步任务 Worker：数据库排队、单次提交、周期查询与有界结果收取。"""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import logging
+import signal
+from threading import Event
+from time import monotonic
+from uuid import uuid4
+
+import httpx
+from fastapi import HTTPException
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.language_models.chat_models import BaseChatModel
+from openai import APIStatusError, APITimeoutError
+from sqlalchemy import func, or_, select
+
+from app.services.chat.turn_recovery import abandoned
+from app.services.chat.laboratory import recover_turn
+from app.core.db import async_session_maker, close_db
+from app.core.dev_runtime import process_identity
+from app.core.contracts.provider_media import RemoteTaskReference
+from app.core.contracts.model_capabilities import ModelCapabilityProfile
+from app.core.integrations.langchain_chat import build_langchain_chat
+from app.core.integrations.model_capabilities import describe_operation
+from app.core.contracts.model_provider import UnsupportedModelInput
+from app.core.integrations.media_provider import bind_media_provider, ProviderDataError
+from app.core.contracts.directing.scene_storyboard import SceneStoryboard, StoryboardApplication, StoryboardOrganization, StoryboardReviewReport
+from app.core.contracts.task import TaskStatus
+from app.models.llm import Model, ModelCategoryKey, Provider
+from app.models.task import Task
+from app.services.file_cleanup import FileCleaner, ORPHAN_AUDIT_LOGGER
+from app.services.directing.errors import DirectingOutputError
+from app.services.directing.review_revision import ReviewRevisionService
+from app.services.directing.storyboard_assembly import validate_storyboard
+from app.services.directing.storyboard_prompt import prompt_units
+from app.services.directing.storyboard_repair import apply_repair, merge_recheck, repair_fields, repair_storyboard
+from app.services.directing.storyboard_review import review_storyboard
+from app.services.directing.storyboard_review_basis import canvas_review_evidence, canvas_review_fingerprint
+from app.services.directing.existing_storyboard_check import (
+    STORYBOARD_CHECK_KIND, patch_saved_design, saved_repair_fields, saved_review_inputs,
+)
+from app.schemas.generation_canvas import CanvasDocument
+from app.services.directing.store import DirectingStore, ContinuityNotReady, RevisionConflict
+from app.services.generation.media_execution import build_media_input, deliver_media, load_media_inputs, restore_media_config, store_media_output
+from app.services.generation_canvas.approved_edits import advance_approved_canvas_edits
+from app.services.generation_canvas.approved_generation import (
+    advance_approved_canvas_generations, begin_approved_provider_submission, preserve_approved_provider_submission,
+)
+from app.services.generation_canvas.assistant_generation import publish_generation_changes
+from app.services.generation_canvas.assistant_review import advance_assistant_reviews
+from app.services.llm.provider_resolver import resolve_provider_config_from_provider
+from app.services.script_processing_worker import generate_script_result
+from app.services.studio.experiment_messages import ExperimentMessageDraft, append_experiment_messages
+from app.services.task_service import (
+    REMOTE_CANCEL_SENT,
+    AUTO_CHECK_DISPATCH, MEDIA_KINDS, SUBMISSION_UNKNOWN, TASK_KINDS, TaskService, utcnow,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class ScriptStopHandler(BaseCallbackHandler):
+    """脚本停止或超期后拒绝下一次模型请求，已发出的请求依靠网络超时结束。"""
+
+    raise_error = True
+
+    def __init__(self, stopped: Event, deadline: float):
+        """跨线程共享停止信号，截止时间使用单调时钟。"""
+        self.stopped = stopped
+        self.deadline = deadline
+
+    def on_chat_model_start(self, serialized, messages, **kwargs):
+        """在实际发送模型请求前检查，防止超时任务继续执行后续模型步骤。"""
+        if self.stopped.is_set() or monotonic() >= self.deadline:
+            raise TimeoutError("script execution stopped")
+
+
+@dataclass(frozen=True)
+class WorkerLimits:
+    """本地请求并发与远端运行配额独立，避免长媒体任务耗尽文本容量。"""
+
+    text: int = 4
+    submit: int = 4
+    poll: int = 8
+    download: int = 4
+    remote: int = 32
+    request_seconds: int = 120
+    execution_seconds: int = 1800
+    tracking_seconds: int = 86400
+
+
+class TaskWorker:
+    """部署一个 Worker 调度进程；进程内部按资源类型并发执行，不恢复本地步骤。"""
+
+    def __init__(self, sessions=async_session_maker, *, limits: WorkerLimits | None = None, client: httpx.AsyncClient | None = None):
+        """注入数据库和 HTTP 客户端，便于使用真实事务与模拟供应商验证。"""
+        self.sessions = sessions
+        self.limits = limits or WorkerLimits()
+        self.worker_id = uuid4().hex
+        self.client = client
+        self.chat_jobs: dict[tuple[str, str], asyncio.Task] = {}
+        self.jobs: dict[str, asyncio.Task] = {}
+        self.phases: dict[str, str] = {}
+        self.download_slots = asyncio.Semaphore(self.limits.download)
+        self.text_pool = ThreadPoolExecutor(max_workers=self.limits.text, thread_name_prefix="task-text")
+        self.text_threads: dict[str, asyncio.Future] = {}
+        self.stopping = asyncio.Event()
+        self.cleaner = FileCleaner(self.sessions, worker_id=self.worker_id)
+        self.maintenance: asyncio.Task | None = None
+        self.assistant_review: asyncio.Task | None = None
+        self.next_cleanup_at = 0.0
+
+    async def run(self) -> None:
+        """启动时中断旧本地执行，有远端 ID 的任务保留并继续查询。"""
+        owns_client = self.client is None
+        if owns_client:
+            self.client = httpx.AsyncClient(timeout=self.limits.request_seconds,
+                limits=httpx.Limits(max_connections=self.limits.submit + self.limits.poll + self.limits.download))
+        try:
+            async with self.sessions() as db:
+                await TaskService(db).interrupt_previous_workers(worker_id=self.worker_id)
+                await db.commit()
+            while not self.stopping.is_set():
+                try:
+                    await self.tick()
+                    self._schedule_cleanup()
+                    self._schedule_assistant_review()
+                except Exception as error:
+                    logger.error("task scheduler iteration failed: %s", type(error).__name__)
+                try:
+                    await asyncio.wait_for(self.stopping.wait(), timeout=1)
+                except TimeoutError:
+                    pass
+        finally:
+            for job in (*self.chat_jobs.values(), *self.jobs.values()):
+                job.cancel()
+            await asyncio.gather(*self.chat_jobs.values(), *self.jobs.values(), return_exceptions=True)
+            if self.maintenance is not None:
+                self.maintenance.cancel()
+                await asyncio.gather(self.maintenance, return_exceptions=True)
+            if self.assistant_review is not None:
+                self.assistant_review.cancel()
+                await asyncio.gather(self.assistant_review, return_exceptions=True)
+            self.text_pool.shutdown(wait=False, cancel_futures=True)
+            if owns_client:
+                await self.client.aclose()
+
+    def _schedule_cleanup(self) -> None:
+        """每三十秒最多启动一轮独立清理，不占用生成任务的并发名额。"""
+        now = asyncio.get_running_loop().time()
+        if now < self.next_cleanup_at or (self.maintenance is not None and not self.maintenance.done()):
+            return
+        self.next_cleanup_at = now + 30
+
+        async def clean():
+            """记录清理异常，下轮继续扫描，不影响任务调度。"""
+            try:
+                await self.cleaner.run_once()
+            except Exception as error:
+                logger.warning("file maintenance failed: %s", type(error).__name__)
+
+        self.maintenance = asyncio.create_task(clean())
+
+    def _schedule_assistant_review(self) -> None:
+        """Keep model review outside the scheduling loop for existing generation tasks."""
+        if self.assistant_review is not None and not self.assistant_review.done():
+            return
+
+        async def review():
+            try:
+                await advance_assistant_reviews(self.sessions)
+            except Exception as error:
+                logger.warning("canvas assistant review failed: %s", type(error).__name__)
+
+        self.assistant_review = asyncio.create_task(review())
+
+    async def tick(self) -> None:
+        """只在资源有空位时领取任务；远端任务只读取状态，不重新入队。"""
+        for key in await abandoned(self.sessions):
+            key = tuple(key)
+            if key not in self.chat_jobs:
+                job = asyncio.create_task(self._recover_chat(*key))
+                self.chat_jobs[key] = job
+        try:
+            await advance_approved_canvas_edits(self.sessions)
+        except Exception as error:
+            logger.warning("canvas edit approval processing failed: %s", type(error).__name__)
+        try:
+            await advance_approved_canvas_generations(self.sessions)
+        except Exception as error:
+            logger.warning("canvas generation approval processing failed: %s", type(error).__name__)
+        try:
+            await publish_generation_changes(self.sessions)
+        except Exception as error:
+            logger.warning("canvas assistant generation projection failed: %s", type(error).__name__)
+        async with self.sessions() as db:
+            await TaskService(db).expire_tasks()
+            remote_count = await db.scalar(select(func.count()).select_from(Task).where(
+                Task.status == "running", Task.execution_mode == "remote", Task.stage != SUBMISSION_UNKNOWN,
+            )) or 0
+            for phase, kinds, capacity in (("text", TASK_KINDS - MEDIA_KINDS, self.limits.text),
+                                           ("submit", MEDIA_KINDS, self.limits.submit)):
+                occupied = {task_id for task_id, current in self.phases.items() if current == phase}
+                if phase == "text":
+                    occupied.update(self.text_threads)
+                available = capacity - len(occupied)
+                for _ in range(max(0, available)):
+                    stmt = select(Task).where(Task.status == "queued", Task.kind.in_(kinds),
+                        or_(Task.deadline_at.is_(None), Task.deadline_at > utcnow()), Task.cancel_requested_at.is_(None))
+                    if remote_count >= self.limits.remote:
+                        stmt = stmt.where(Task.execution_mode == "direct")
+                    task = await db.scalar(stmt.order_by(Task.created_at, Task.id).limit(1).with_for_update(skip_locked=True))
+                    if task is None:
+                        break
+                    claimed = await TaskService(db).claim(task.id, worker_id=self.worker_id, timeout_seconds=self.limits.execution_seconds)
+                    await db.commit()
+                    if claimed:
+                        if task.execution_mode == "remote":
+                            remote_count += 1
+                        self._start(task.id, phase, self._execute(task.id))
+            available = self.limits.poll - list(self.phases.values()).count("poll")
+            due = list(await db.scalars(select(Task.id).where(
+                Task.status == "running", Task.execution_mode == "remote", Task.provider_task_id.is_not(None),
+                Task.id.not_in(list(self.jobs)),
+                or_(Task.next_poll_at <= utcnow(), Task.deadline_at <= utcnow(),
+                    Task.cancel_requested_at.is_not(None) & or_(
+                        Task.remote_status.is_(None), Task.remote_status.not_in(REMOTE_CANCEL_SENT),
+                    )),
+            ).order_by(Task.next_poll_at, Task.id).limit(max(0, available))))
+            await db.commit()
+        for task_id in due:
+            self._start(task_id, "poll", self._poll(task_id))
+
+    async def _recover_chat(self, session_id, turn_id):
+        try:
+            await recover_turn(self.sessions, session_id, turn_id)
+        except Exception as error:
+            logger.warning("laboratory turn recovery failed: %s", type(error).__name__)
+        finally:
+            self.chat_jobs.pop((session_id, turn_id), None)
+
+    def _start(self, task_id: str, phase: str, operation) -> None:
+        """同进程每个任务最多一个活动操作；结束时释放调度名额。"""
+        self.phases[task_id] = phase
+        job = asyncio.create_task(operation)
+        self.jobs[task_id] = job
+
+        def done(completed):
+            """消费异常并释放任务引用，不把异常或取消伪装为成功。"""
+            self.jobs.pop(task_id, None)
+            self.phases.pop(task_id, None)
+            if not completed.cancelled() and completed.exception() is not None:
+                logger.error("task operation failed before persistence: task=%s error=%s", task_id, type(completed.exception()).__name__)
+
+        job.add_done_callback(done)
+
+    async def _load(self, task_id: str, *, handle_remote_cancel: bool = False):
+        """读取最新活动任务并裁决取消，返回脱离数据库会话的任务数据。"""
+        async with self.sessions() as db:
+            task = await db.get(Task, task_id)
+            if task is None or task.status != TaskStatus.running:
+                return None
+            if task.cancel_requested_at and not (handle_remote_cancel and task.provider_task_id):
+                await TaskService(db).finish(task_id, cancelled=True)
+                await db.commit()
+                return None
+            return task
+
+    async def _execute(self, task_id: str) -> None:
+        """本地执行一次；图片同步结果收取，远端 ID 持久化后释放提交名额。"""
+        try:
+            async with asyncio.timeout(self.limits.execution_seconds):
+                task = await self._load(task_id)
+                if task is None:
+                    return
+                if task.kind == AUTO_CHECK_DISPATCH:
+                    from app.services.generation_canvas.automatic_checks import dispatch_automatic_checks
+                    async with self.sessions.begin() as db:
+                        await dispatch_automatic_checks(db, task)
+                    return
+                if task.kind not in MEDIA_KINDS:
+                    await self._text(task)
+                    return
+                cfg = restore_media_config(task)
+                async with self.sessions() as db:
+                    snapshot, files = await load_media_inputs(db, task)
+                inp = await build_media_input(task, snapshot, files)
+                if await self._load(task_id) is None:
+                    return
+                if task.target_type == "directing_unit":
+                    async with self.sessions() as db:
+                        await DirectingStore(db, task.project_id).validate_task_continuity(task)
+                if task.target_type == 'canvas_node':
+                    async with self.sessions.begin() as db:
+                        if not await begin_approved_provider_submission(db, task_id, worker_id=self.worker_id):
+                            return
+                elif task.execution_mode == "remote":
+                    async with self.sessions.begin() as db:
+                        if not await TaskService(db).begin_provider_submission(task_id, worker_id=self.worker_id):
+                            return
+                result = await bind_media_provider(cfg, client=self.client).invoke(inp)
+                if isinstance(result, RemoteTaskReference):
+                    async with self.sessions() as db:
+                        await TaskService(db).record_submission(task_id, provider_task_id=result.task_id, tracking_seconds=self.limits.tracking_seconds)
+                        await db.commit()
+                else:
+                    await self._save(task, result)
+        except asyncio.CancelledError:
+            async with self.sessions() as db:
+                current = await db.get(Task, task_id)
+                if current is not None and not (current.execution_mode == "remote" and current.provider_task_id):
+                    service = TaskService(db)
+                    requeued = current.kind == AUTO_CHECK_DISPATCH and await service.requeue_automatic_dispatch(task_id)
+                    if not requeued and not await service.mark_provider_submission_unknown(task_id):
+                        await service.finish(task_id, error_code="execution_interrupted", error="执行进程已停止，请重新提交")
+                    await db.commit()
+            raise
+        except TimeoutError:
+            if not await self._preserve_unknown_submission(task_id):
+                await self._fail(task_id, "execution_timeout", "任务执行超时")
+        except ContinuityNotReady as error:
+            await self._fail(task_id, "continuity_changed", str(error))
+        except DirectingOutputError as error:
+            await self._fail(task_id, 'directing_output_invalid', str(error),
+                result=({'storyboard_structure': error.storyboard_structure} if error.storyboard_structure else
+                        {'design_diagnostics': error.diagnostics.model_dump(mode='json')} if error.diagnostics else None))
+        except ProviderDataError as error:
+            await self._fail(task_id, "submission_failed", self._error_message(error))
+        except httpx.HTTPStatusError as error:
+            status_code = error.response.status_code
+            rejected = 400 <= status_code < 500 and status_code != 408
+            if rejected or not await self._preserve_unknown_submission(task_id):
+                await self._fail(task_id, "submission_failed", self._error_message(error))
+        except Exception as error:
+            if not await self._preserve_unknown_submission(task_id):
+                await self._fail(task_id, "submission_failed", self._error_message(error))
+
+    async def _preserve_unknown_submission(self, task_id: str) -> bool:
+        async with self.sessions.begin() as db:
+            if await preserve_approved_provider_submission(db, task_id):
+                return True
+            task = await db.get(Task, task_id, with_for_update=True, populate_existing=True)
+            if task is None or task.execution_mode != "remote" or task.target_type == "canvas_node":
+                return False
+            return bool(task.provider_task_id) or await TaskService(db).mark_provider_submission_unknown(task_id)
+
+    async def _poll(self, task_id: str) -> None:
+        """单次查询失败可延后再查；跟踪截止后最终查询仍未完成则结束本地任务。"""
+        # CancelledError must escape so shutdown can resume polling on restart.
+        # pylint: disable=try-except-raise
+        try:
+            async with asyncio.timeout(self.limits.execution_seconds):
+                task = await self._load(task_id, handle_remote_cancel=True)
+                if task is None:
+                    return
+                cfg = restore_media_config(task)
+                provider = bind_media_provider(cfg, client=self.client)
+                reference = RemoteTaskReference(task.kind, task.provider_task_id)
+                try:
+                    if task.cancel_requested_at and task.remote_status not in REMOTE_CANCEL_SENT:
+                        async with self.sessions.begin() as db:
+                            sending = await TaskService(db).begin_remote_cancel(task_id)
+                        if not sending:
+                            return
+                        profile = ModelCapabilityProfile.model_validate(
+                            (task.input_snapshot.get("execution_config") or {}).get("capability_profile") or {},
+                        )
+                        outcome = ("unsupported" if "remote_cancel" in profile.model_fields_set and not profile.remote_cancel
+                                   else await provider.cancel(reference))
+                        async with self.sessions.begin() as db:
+                            await TaskService(db).record_remote_cancel(task_id, outcome)
+                        return
+                    observed = await provider.poll(reference)
+                except (httpx.TransportError, httpx.HTTPStatusError) as error:
+                    if task.deadline_at and task.deadline_at <= utcnow():
+                        await self._fail(task_id, "tracking_timeout", "供应商状态跟踪超时")
+                    else:
+                        async with self.sessions() as db:
+                            await TaskService(db).record_poll_result(task_id, error=self._error_message(error), next_poll_seconds=15)
+                            await db.commit()
+                    return
+                async with self.sessions() as db:
+                    await TaskService(db).record_poll_result(task_id, remote_status=observed.status)
+                    await db.commit()
+                if observed.status == "succeeded":
+                    await self._save(task, observed.outputs)
+                elif observed.status == "running" and task.deadline_at and task.deadline_at <= utcnow():
+                    await self._fail(task_id, "tracking_timeout", "供应商状态跟踪超时")
+        except asyncio.CancelledError:
+            # 已有远端 ID 的任务不因本地退出而失败，下次启动继续查询同一 ID。
+            raise
+        except Exception as error:
+            await self._fail(task_id, "result_failed", self._error_message(error))
+        # pylint: enable=try-except-raise
+
+    async def _save(self, task: Task, outputs) -> None:
+        """独立限制下载并发，逐个保存部分结果，全部完成后原子交付终态。"""
+        expected = int((task.input_snapshot.get("operation_input") or {}).get("count", 1))
+        if len(outputs) != expected:
+            raise ProviderDataError("provider_output_count_mismatch")
+        async with self.download_slots:
+            self.phases[task.id] = "download"
+            for ordinal, output in enumerate(outputs):
+                if await self._load(task.id) is None:
+                    return
+                await store_media_output(self.sessions, self.client, task_id=task.id, ordinal=ordinal, kind=task.kind, output=output)
+        async with self.sessions() as db:
+            await TaskService(db).finish(task.id, deliver=deliver_media)
+            await db.commit()
+
+    async def _text(self, task: Task) -> None:
+        """先解析模型后释放事务；同步 Agent 在有界线程池执行，结果统一交付。"""
+        if task.kind == "canvas_check":
+            await self._canvas_check(task)
+            return
+        if task.target_type == "canvas_node":
+            await self._canvas_text(task)
+            return
+        stopped = Event()
+        async with self.sessions() as db:
+            model = await db.get(Model, task.input_snapshot.get("model_id"))
+            provider = await db.get(Provider, task.provider_id) if task.provider_id else None
+            if model is None or provider is None or model.category != ModelCategoryKey.text or model.provider_id != provider.id:
+                raise ProviderDataError("text_model_unavailable")
+            cfg = resolve_provider_config_from_provider(provider=provider, category=ModelCategoryKey.text)
+            if cfg.provider_key != task.input_snapshot.get("provider_key"):
+                raise ProviderDataError("provider_route_changed")
+            params = dict(model.params or {})
+            params.update(model=task.input_snapshot["model_name"], api_key=cfg.api_key, base_url=cfg.base_url,
+                          max_retries=0, timeout=self.limits.request_seconds)
+            if task.kind == "text_chat":
+                params["http_async_client"] = self.client
+            if task.kind != "text_chat":
+                params["callbacks"] = [ScriptStopHandler(stopped, monotonic() + self.limits.execution_seconds)]
+            directing = task.kind in {"directing_storyboard", STORYBOARD_CHECK_KIND, "directing_object_extract", "directing_shooting_check", "directing_divide", "directing_design", "directing_review", "directing_review_revision"}
+            if directing:
+                # 长工作单持续接收分片，避免非流式等待完整响应触发读取超时。
+                params["streaming"] = True
+            if (directing or task.kind == "text_chat") and not params.get("use_responses_api"):
+                params["extra_body"] = {**params.get("extra_body", {}), "enable_thinking": False}
+            capability = describe_operation(cfg.provider_key, model.name, ModelCapabilityProfile.model_validate(
+                model.capability_profile or {},
+            ), operation="chat").features
+            llm = build_langchain_chat(provider_key=cfg.provider_key, tools_available=capability.tool_results, **params)
+            stage = {"directing_storyboard": "extracting_storyboard", STORYBOARD_CHECK_KIND: 'reviewing_storyboard',
+                     "directing_object_extract": "extracting_objects"}.get(task.kind)
+            if task.input_snapshot.get('review_retry_from'):
+                stage = task.input_snapshot.get('review_retry_stage', 'reviewing_storyboard')
+            if stage:
+                await TaskService(db).report_progress(task.id, progress=None, stage=stage)
+                await db.commit()
+        if task.kind == 'directing_storyboard':
+            await self._storyboard_task(task, llm, stopped)
+            return
+        if task.kind == STORYBOARD_CHECK_KIND:
+            await self._saved_storyboard_check(task, llm, stopped)
+            return
+        if task.kind == "text_chat":
+            roles = {"system": SystemMessage, "user": HumanMessage, "assistant": AIMessage}
+            messages = task.input_snapshot["operation_input"]["messages"]
+            response = await llm.ainvoke([roles[item["role"]](content=item["content"]) for item in sorted(messages, key=lambda item: item["sequence"])])
+            text = response.content
+            if not isinstance(text, str) or not text.strip():
+                raise ProviderDataError("text_result_empty")
+            result = {"text": text, "model_id": task.input_snapshot["model_id"]}
+
+            async def deliver(db, current):
+                """任务成功事务中追加助手消息；重复终结不会再次调用。"""
+                messages = await append_experiment_messages(db, session_id=current.target_id,
+                    drafts=[ExperimentMessageDraft(role="assistant", content=text)])
+                result["assistant_message_id"] = messages[0].id
+        else:
+            args = task.input_snapshot["run_args"]
+            generated = await self._run_script(task, llm, args, stopped)
+            result = generated.model_dump()
+
+            deliver = None
+            if task.kind == "directing_object_extract":
+                from app.services.directing.scene_objects import SceneObjectService
+
+                async def deliver(db, current):
+                    """成功任务与候选准备在同一事务交付。"""
+                    try:
+                        candidate = await SceneObjectService(db, current.project_id).complete_extraction(current, generated)
+                    except RevisionConflict as error:
+                        raise DirectingOutputError(str(error)) from error
+                    result.clear()
+                    result.update(candidate.model_dump(mode="json"))
+
+            elif task.kind == "directing_review_revision":
+                async def deliver(db, current):
+                    """候选和服务端预览同时完成，展示历史无需重读模型配置。"""
+                    candidate = await ReviewRevisionService(db, current.project_id).complete_candidate(current, result)
+                    result.clear()
+                    result.update(candidate.model_dump(mode="json"))
+        async with self.sessions() as db:
+            await TaskService(db).finish(task.id, result=result, deliver=deliver)
+            await db.commit()
+
+    async def _storyboard_task(self, task: Task, llm, stopped: Event) -> None:
+        """Review the frozen draft, optionally repair once, then publish only the verified candidate."""
+        args = task.input_snapshot['run_args']
+        targeted = task.input_snapshot.get('review_targeted_repair')
+        repair = None
+        if source_id := task.input_snapshot.get('review_retry_from'):
+            async with self.sessions() as db:
+                source = await db.get(Task, source_id)
+                saved = source.result
+            generated = SceneStoryboard.model_validate(saved['review_draft'])
+            if saved['review_production']:
+                generated.attach_production(StoryboardOrganization.model_validate({'shots': saved['review_production']}))
+            repair = None if targeted else saved.get('review_repair')
+        else:
+            generated = await self._run_script(task, llm, args, stopped)
+            async with self.sessions() as db:
+                await TaskService(db).report_progress(task.id, progress=None, stage='assembling_storyboard')
+                await db.commit()
+        async with self.sessions() as db:
+            checkpoint = await self._prepare_storyboard_checkpoint(db, task, generated, repair)
+            prior = saved if source_id else (await db.get(Task, task.id)).result or {}
+            structure_history = prior.get('structure_history') or prior.get('storyboard_structure')
+            if structure_history:
+                checkpoint['structure_history'] = structure_history
+            if source_id and not targeted and saved.get('repair_details'):
+                checkpoint['repair_details'] = saved['repair_details']
+            stage = 'rechecking_storyboard' if repair else 'repairing_storyboard' if targeted else 'reviewing_storyboard'
+            if not await self._save_storyboard_checkpoint(db, task, checkpoint, stage):
+                return
+        checkpoint['prompt_repair'] = prior.get('prompt_repair', {})
+        checkpoint = await self._write_storyboard_prompts(task, llm, stopped, checkpoint, prior)
+        review = (StoryboardReviewReport.model_validate(targeted['report']) if targeted and not repair
+                  else await self._review_storyboard_checkpoint(task, llm, stopped, checkpoint))
+        may_repair = (not source_id or targeted) and (targeted or not task.input_snapshot.get('review_exact_plan'))
+        if not repair and may_repair and review.state == 'conflict' and (args['mode'] == 'complete' or any(issue.prompt_unit_ids for issue in review.issues)):
+            selected = StoryboardReviewReport.model_validate({'issues': [targeted['issue']]}) if targeted else review
+            checkpoint, review = await self._repair_storyboard_checkpoint(task, llm, stopped, generated, checkpoint, review, selected)
+            if checkpoint is None:
+                return
+        details = checkpoint.get('repair_details')
+        if details and details['status'] == 'applied':
+            details['reason'] = ('修正已完成并通过复查。' if review.state == 'passed' else
+                                 '修正已完成，复查仍存在设计冲突。' if review.state == 'conflict' else
+                                 '修正已完成，复查仍有依据不足的提示。')
+        async with self.sessions() as db:
+            candidate = {key: checkpoint[key] for key in ('base_revision', 'document')}
+            if review.state == 'conflict' or task.input_snapshot.get('reextract_canvas_id'):
+                candidate.update({key: checkpoint[key] for key in ('review_draft', 'review_production')})
+            if 'reviewed_plan_fingerprint' in checkpoint:
+                candidate['reviewed_plan_fingerprint'] = checkpoint['reviewed_plan_fingerprint']
+            await TaskService(db).finish(task.id, result={**candidate, 'review_state': review.state,
+                'review': review.model_dump(mode='json'),
+                'prompt_inputs': checkpoint.get('prompt_inputs', {}), 'prompt_state': checkpoint.get('prompt_state'),
+                'prompt_repair': checkpoint.get('prompt_repair', {}),
+                'review_repair': checkpoint.get('review_repair'),
+                'repair_details': checkpoint.get('repair_details'),
+                'structure_history': checkpoint.get('structure_history')})
+            await db.commit()
+
+    async def _write_storyboard_prompts(self, task, llm, stopped, checkpoint, prior):
+        """Persist each completed unit before proceeding; retry never repeats valid writing."""
+        from app.services.directing.storyboard_prompt import writing_inputs, input_identity, write_video_prompt, apply_video_prompt
+        from app.schemas.generation_canvas import VideoModelCard
+        document = CanvasDocument.model_validate(checkpoint['document'])
+        saved_cards = {card['id']: card for card in prior.get('document', {}).get('cards', [])}
+        identities = dict(prior.get('prompt_inputs', {}))
+        checkpoint['prompt_inputs'] = {}
+        for card in document.cards:
+            if not isinstance(card, VideoModelCard):
+                continue
+            inputs = writing_inputs(document, card, task.input_snapshot['run_args'])
+            if findings := checkpoint.get('prompt_repair', {}).get(card.id):
+                inputs['review_findings'] = findings
+            previous = saved_cards.get(card.id, {})
+            identity = input_identity(inputs, previous.get('generated_prompt'))
+            if identities.get(card.id) == identity and previous.get('generated_prompt'):
+                card.prompt = VideoModelCard.model_validate(previous).prompt
+                card.generated_prompt = VideoModelCard.model_validate(previous).generated_prompt
+            elif not card.generated_prompt:
+                checkpoint['prompt_state'] = 'pending'
+                checkpoint['document'] = document.model_dump(mode='json')
+                async with self.sessions() as db:
+                    if not await self._save_storyboard_checkpoint(db, task, checkpoint, 'writing_video_prompts'):
+                        raise DirectingOutputError('任务已取消')
+                result = await self._run_script(task, llm, inputs, stopped, execute=write_video_prompt)
+                apply_video_prompt(card, result)
+            checkpoint['prompt_inputs'][card.id] = input_identity(inputs, card.generated_prompt.model_dump(mode='json'))
+            checkpoint['document'] = document.model_dump(mode='json')
+            async with self.sessions() as db:
+                if not await self._save_storyboard_checkpoint(db, task, checkpoint, 'writing_video_prompts'):
+                    raise DirectingOutputError('任务已取消')
+        checkpoint['prompt_state'] = 'complete'
+        if saved := task.input_snapshot.get('review_current_document'):
+            from app.services.directing.scene_storyboard import SceneStoryboardService
+            async with self.sessions() as db:
+                planned, _ = await SceneStoryboardService(db, task.project_id).plan_extraction(task,
+                    CanvasDocument.model_validate(saved), document,
+                    StoryboardApplication(expected_revision=checkpoint['base_revision'],
+                        overwrite_card_ids=task.input_snapshot.get('review_overwrite_card_ids', [])))
+                checkpoint['effective_canvas'] = canvas_review_evidence(planned)
+                checkpoint['reviewed_plan_fingerprint'] = canvas_review_fingerprint(planned)
+        async with self.sessions() as db:
+            if not await self._save_storyboard_checkpoint(db, task, checkpoint, 'reviewing_storyboard'):
+                raise DirectingOutputError('任务已取消')
+        return checkpoint
+
+    async def _saved_storyboard_check(self, task: Task, llm, stopped: Event) -> None:
+        """Inspect a frozen saved design, optionally applying one requested patch to its candidate only."""
+        snapshot = task.input_snapshot
+        targeted = snapshot.get('review_targeted_repair')
+        prior = {}
+        fresh_repair = False
+        if source_id := snapshot.get('review_retry_from'):
+            async with self.sessions() as db:
+                source = await db.get(Task, source_id)
+                prior = source.result or {}
+                fresh_repair = bool(targeted and source.status == TaskStatus.succeeded)
+        document = CanvasDocument.model_validate(prior.get('document', snapshot['check_document']))
+        checkpoint = {'base_revision': snapshot['check_revision'], 'document': document.model_dump(mode='json'),
+                      'review_state': 'pending', 'check_patches': prior.get('check_patches', []),
+                      'review_repair': None if fresh_repair else prior.get('review_repair')}
+        stage = 'rechecking_storyboard' if checkpoint['review_repair'] else 'repairing_storyboard' if targeted else 'reviewing_storyboard'
+        async with self.sessions() as db:
+            if not await self._save_storyboard_checkpoint(db, task, checkpoint, stage):
+                return
+        if targeted and not checkpoint['review_repair']:
+            checkpoint, review = await self._repair_saved_storyboard(task, llm, stopped, document, checkpoint, targeted)
+            if checkpoint is None:
+                return
+        else:
+            review = await self._recheck_saved_storyboard(task, llm, stopped, document, checkpoint.get('review_repair'))
+        async with self.sessions() as db:
+            await TaskService(db).finish(task.id, result={**checkpoint, 'review_state': review.state,
+                'review': review.model_dump(mode='json')})
+            await db.commit()
+
+    async def _recheck_saved_storyboard(self, task, llm, stopped, document, repair):
+        """Check all saved evidence or merge results for the affected neighboring shots."""
+        inputs = saved_review_inputs(document)
+        if repair:
+            inputs['recheck_shot_ids'] = repair['recheck_shot_ids']
+        stopped.clear()
+        report = await self._run_script(task, llm, inputs, stopped, execute=review_storyboard)
+        return merge_recheck(StoryboardReviewReport.model_validate(repair['report']), report,
+                             repair['recheck_shot_ids']) if repair else report
+
+    async def _repair_saved_storyboard(self, task, llm, stopped, document, checkpoint, targeted):
+        """Consume the requested correction before calling the external model."""
+        previous = StoryboardReviewReport.model_validate(targeted['report'])
+        selected = StoryboardReviewReport.model_validate({'issues': [targeted['issue']]})
+        eligible = saved_repair_fields(document, selected)
+        if not eligible:
+            return checkpoint, previous
+        repair = {'report': targeted['report'], 'recheck_shot_ids': []}
+        checkpoint = {**checkpoint, 'review_repair': repair}
+        async with self.sessions() as db:
+            if not await self._save_storyboard_checkpoint(db, task, checkpoint, 'repairing_storyboard'):
+                return None, previous
+        inputs = {**saved_review_inputs(document), 'review': selected.model_dump(mode='json'),
+                  'repair_targets': [target.model_dump(mode='json') for target, _, _ in eligible.values()]}
+        stopped.clear()
+        edits = await self._run_script(task, llm, inputs, stopped, execute=repair_storyboard)
+        scope, changed = patch_saved_design(document, selected, edits)
+        if not changed:
+            return checkpoint, previous
+        repair = {**repair, 'recheck_shot_ids': scope}
+        checkpoint = {**checkpoint, 'review_repair': repair, 'document': document.model_dump(mode='json'),
+                      'check_patches': [*checkpoint['check_patches'],
+                                        {'issue': targeted['issue'], 'edits': edits.model_dump(mode='json')}]}
+        async with self.sessions() as db:
+            if not await self._save_storyboard_checkpoint(db, task, checkpoint, 'rechecking_storyboard'):
+                return None, previous
+        return checkpoint, await self._recheck_saved_storyboard(task, llm, stopped, document, repair)
+
+    @staticmethod
+    async def _prepare_storyboard_checkpoint(db, task, generated, repair):
+        """Verify the exact draft against shared canvas rules before its next model call."""
+        from app.services.directing.scene_storyboard import SceneStoryboardService
+
+        service = SceneStoryboardService(db, task.project_id)
+        try:
+            candidate = await service.complete_storyboard(task, generated)
+            saved = task.input_snapshot.get('review_current_document')
+            planned = None
+            if saved:
+                planned, _ = await service.plan_extraction(task, CanvasDocument.model_validate(saved), candidate.document,
+                    StoryboardApplication(expected_revision=candidate.base_revision,
+                        overwrite_card_ids=task.input_snapshot.get('review_overwrite_card_ids', [])))
+        except (HTTPException, ValueError) as error:
+            detail = getattr(error, 'detail', None)
+            message = detail.get('message') if isinstance(detail, dict) else detail
+            raise DirectingOutputError(message or '分镜结果无法建立有效画布') from error
+        production = [{'id': shot.id, 'segments': [row.model_dump(mode='json') for row in segments]}
+                      for shot in generated.shots if (segments := generated.production_segments(shot.id))]
+        return {**candidate.model_dump(mode='json'), 'review_state': 'pending',
+                **({'effective_canvas': canvas_review_evidence(planned),
+                    'reviewed_plan_fingerprint': canvas_review_fingerprint(planned)} if planned else {}),
+                'review_draft': generated.model_dump(mode='json'), 'review_production': production, 'review_repair': repair}
+
+    @staticmethod
+    async def _save_storyboard_checkpoint(db, task, checkpoint, stage):
+        """Commit the resume point before external I/O, with cancellation taking precedence."""
+        service = TaskService(db)
+        ready = await service.checkpoint_storyboard_review(task.id, checkpoint, stage=stage)
+        if not ready:
+            await service.finish(task.id, cancelled=True)
+        await db.commit()
+        return ready
+
+    @staticmethod
+    def _storyboard_review_inputs(task, checkpoint):
+        args = task.input_snapshot['run_args']
+        return {'script_text': args['script_text'], 'mode': args['mode'],
+                'objects': [{key: item[key] for key in ('id', 'kind', 'name', 'excerpt')} for item in args['objects']],
+                **({'effective_canvas': checkpoint['effective_canvas']} if 'effective_canvas' in checkpoint else {}),
+                'video_prompts': prompt_units(checkpoint),
+                'storyboard_draft': checkpoint['review_draft']}
+
+    async def _review_storyboard_checkpoint(self, task, llm, stopped, checkpoint):
+        """Review a draft or resume rechecking without reopening its repair budget."""
+        inputs = self._storyboard_review_inputs(task, checkpoint)
+        repair = checkpoint.get('review_repair')
+        if repair:
+            scope = repair['recheck_shot_ids']
+            if scope and 'effective_canvas' in inputs:
+                # Kept manual dependencies can carry a change across the raw draft's shot scopes.
+                scope = [shot['id'] for shot in inputs['effective_canvas']['shots']]
+            inputs['recheck_shot_ids'] = scope
+        stopped.clear()
+        review = await self._run_script(task, llm, inputs, stopped, execute=review_storyboard)
+        if repair:
+            previous = StoryboardReviewReport.model_validate(repair['report'])
+            review = merge_recheck(previous, review, inputs['recheck_shot_ids'])
+        return review
+
+    @staticmethod
+    async def _storyboard_protected_designs(db, task, *, lock=False):
+        from app.services.directing.scene_storyboard import SceneStoryboardService
+
+        snapshot = task.input_snapshot
+        latest = await SceneStoryboardService(db, task.project_id).storyboard_repair_protections(
+            snapshot['canvas_id'], task.target_id, lock=lock)
+        return latest | set(snapshot.get('review_protected_designs', ()))
+
+    async def _repair_storyboard_checkpoint(self, task, llm, stopped, generated, checkpoint, review, selected):
+        """Spend the single automatic attempt before sending it, then recheck the valid change."""
+        prompt_ids = {unit for issue in selected.issues for unit in issue.prompt_unit_ids}
+        if prompt_ids and (task.input_snapshot['run_args']['mode'] != 'complete' or not any(issue.repair_targets for issue in selected.issues)):
+            from copy import deepcopy
+            prior = deepcopy(checkpoint)
+            checkpoint = deepcopy(checkpoint)
+            known = {card['id'] for card in checkpoint['document']['cards'] if card.get('generated_prompt')}
+            if not prompt_ids <= known:
+                raise DirectingOutputError('审查引用了不存在的视频提示词单元')
+            for card in checkpoint['document']['cards']:
+                if card['id'] in prompt_ids:
+                    card['generated_prompt'] = None
+                    prior.get('prompt_inputs', {}).pop(card['id'], None)
+            checkpoint['prompt_repair'] = {**checkpoint.get('prompt_repair', {}),
+                **{unit: selected.model_dump(mode='json') for unit in prompt_ids}}
+            checkpoint['review_repair'] = {'report': review.model_dump(mode='json'),
+                'recheck_shot_ids': list(dict.fromkeys(shot for issue in selected.issues for shot in issue.shot_ids))}
+            checkpoint['repair_details'] = {'status': 'applied', 'reason': '正在修正提示词，原设计保持不变。',
+                'before_review': review.model_dump(mode='json'), 'changes': []}
+            checkpoint = await self._write_storyboard_prompts(task, llm, stopped, checkpoint, prior)
+            return checkpoint, await self._review_storyboard_checkpoint(task, llm, stopped, checkpoint)
+        prior_prompts = checkpoint
+        async with self.sessions() as db:
+            protected = await self._storyboard_protected_designs(db, task)
+            reasons = []
+            allowed = repair_fields(generated, selected, protected, reasons)
+            if not allowed:
+                if prompt_ids:
+                    prompt_selection = selected.model_copy(update={'issues': [issue.model_copy(update={'repair_targets': []}) for issue in selected.issues if issue.prompt_unit_ids]})
+                    outcome = await self._repair_storyboard_checkpoint(task, llm, stopped, generated, checkpoint, review, prompt_selection)
+                else:
+                    reason = '；'.join(dict.fromkeys(reasons)) or '审查未提供可安全修改的目标字段'
+                    checkpoint['repair_details'] = {'status': 'unavailable', 'reason': reason,
+                        'before_review': review.model_dump(mode='json'), 'changes': []}
+                    outcome = checkpoint, review
+                return outcome
+            repair = {'report': review.model_dump(mode='json'), 'recheck_shot_ids': []}
+            checkpoint = {**checkpoint, 'review_repair': repair, 'repair_details': {
+                'status': 'attempted', 'reason': '已使用本次自动修正机会；中断后不重复修正。',
+                'before_review': review.model_dump(mode='json'), 'changes': []}}
+            if not await self._save_storyboard_checkpoint(db, task, checkpoint, 'repairing_storyboard'):
+                return None, review
+        inputs = {**self._storyboard_review_inputs(task, checkpoint), 'review': selected.model_dump(mode='json'),
+                  'repair_targets': [field.target.model_dump(mode='json') for field in allowed.values()]}
+        stopped.clear()
+        edits = await self._run_script(task, llm, inputs, stopped, execute=repair_storyboard)
+        repaired = generated.model_copy(deep=True)
+        async with self.sessions() as db:
+            current = repair_fields(repaired, selected, await self._storyboard_protected_designs(db, task, lock=True))
+            eligible = {key: field for key, field in current.items() if key in allowed}
+            changes = [{**edit.model_dump(mode='json', exclude={'text'}), 'before': eligible[edit.key].note.text,
+                        'after': edit.text} for edit in edits.edits if edit.key in eligible
+                       and eligible[edit.key].note.text != edit.text]
+            scope = apply_repair(repaired, edits, eligible)
+            if not scope:
+                invalid = len({edit.key for edit in edits.edits}) != len(edits.edits) or any(edit.key not in eligible for edit in edits.edits)
+                checkpoint['repair_details'].update(status='rejected' if invalid else 'no_change',
+                    reason='修正包含越界或重复字段，整批修改未采用。' if invalid else '模型未返回有效变化，原草案已保留。')
+                return checkpoint, review
+            validate_storyboard(repaired, task.input_snapshot['run_args'])
+            scope = list(dict.fromkeys([*scope, *(shot for issue in selected.issues if issue.prompt_unit_ids for shot in issue.shot_ids)]))
+            repair = {**repair, 'recheck_shot_ids': scope}
+            details = {**checkpoint['repair_details'], 'status': 'applied', 'reason': '修正已通过结构校验，仍需复查。', 'changes': changes}
+            history = checkpoint.get('structure_history')
+            checkpoint = await self._prepare_storyboard_checkpoint(db, task, repaired, repair)
+            if history:
+                checkpoint['structure_history'] = history
+            checkpoint['repair_details'] = details
+            if not await self._save_storyboard_checkpoint(db, task, checkpoint, 'rechecking_storyboard'):
+                return None, review
+        checkpoint['prompt_repair'] = {**prior_prompts.get('prompt_repair', {}),
+            **{unit: selected.model_dump(mode='json') for unit in prompt_ids}}
+        prior_prompts = {**prior_prompts, 'prompt_inputs': {key: value for key, value in prior_prompts.get('prompt_inputs', {}).items() if key not in prompt_ids}}
+        checkpoint = await self._write_storyboard_prompts(task, llm, stopped, checkpoint, prior_prompts)
+        return checkpoint, await self._review_storyboard_checkpoint(task, llm, stopped, checkpoint)
+
+    def _frozen_text_model(self, task: Task) -> BaseChatModel:
+        """Use only the provider and model configuration captured at admission."""
+        from app.core.contracts.generation import FrozenGenerationConfig
+        from app.services.generation_canvas.check_models import check_model_parameters
+        frozen = FrozenGenerationConfig.model_validate(task.input_snapshot.get('execution_config'))
+        if task.kind == 'canvas_check':
+            params = check_model_parameters(frozen)
+        else:
+            params = dict(frozen.model_params)
+            if not params.get('use_responses_api'):
+                params['extra_body'] = {**params.get('extra_body', {}), 'enable_thinking': False}
+        params.update(model=frozen.model_name, api_key=frozen.api_key, base_url=frozen.base_url,
+                      max_retries=0, timeout=self.limits.request_seconds, http_async_client=self.client)
+        capability = describe_operation(frozen.provider_key, frozen.model_name, ModelCapabilityProfile.model_validate(
+            frozen.capability_profile or {},
+        ), operation="chat").features
+        return build_langchain_chat(provider_key=frozen.provider_key, tools_available=capability.tool_results, **params)
+
+    async def _canvas_check(self, task: Task) -> None:
+        """Execute one semantic item and publish only its validated observation."""
+        import json
+        from app.services.generation_canvas.check_product_text import (
+            PRODUCT_TEXT_CATEGORY, PRODUCT_TEXT_INSTRUCTIONS, parse_product_text,
+        )
+        from app.services.generation_canvas.check_product_video import VIDEO_PRODUCT_CHECK
+        from app.services.generation_canvas.check_product_visual import VISUAL_PRODUCT_CHECK
+        from app.services.generation_canvas.check_rechecks import recheck_prompt
+        from app.services.generation_canvas.check_text import TEXT_CHECKS
+        snapshot = task.input_snapshot
+        observation = snapshot['observation']
+        category = snapshot.get('check_category', 'P01')
+        if category == 'P03':
+            item = await self._canvas_reference_check(task, observation)
+            result = item.model_dump(mode='json') if item is not None else None
+        elif category in (VISUAL_PRODUCT_CHECK, VIDEO_PRODUCT_CHECK):
+            results = await (self._canvas_product_video(task, observation) if category == VIDEO_PRODUCT_CHECK
+                             else self._canvas_product_visual(task, observation))
+            result = {'results': {key: value.model_dump(mode='json') for key, value in results.items()}} if results is not None else None
+        else:
+            instructions = PRODUCT_TEXT_INSTRUCTIONS if category == PRODUCT_TEXT_CATEGORY else TEXT_CHECKS[category][0]
+            instructions, context = recheck_prompt(instructions, observation, snapshot)
+            messages = [SystemMessage(content=instructions),
+                        HumanMessage(content=json.dumps(context, ensure_ascii=False))]
+            reply = await self._frozen_text_model(task).ainvoke(messages)
+            if category == PRODUCT_TEXT_CATEGORY:
+                results = parse_product_text(observation, reply.content)
+                result = {'results': {key: value.model_dump(mode='json') for key, value in results.items()}} if results is not None else None
+            else:
+                item = TEXT_CHECKS[category][1](snapshot['item_id'], observation, reply.content)
+                result = item.model_dump(mode='json') if item is not None else None
+        if result is None:
+            await self._fail(task.id, 'canvas_check_response_invalid', '检查模型返回无法解析')
+            return
+        async with self.sessions() as db:
+            await TaskService(db).finish(task.id, result=result)
+            await db.commit()
+
+    async def _canvas_reference_check(self, task: Task, observation: dict):
+        """Read only the associated image and report whether any pixels were supplied."""
+        import json
+        from app.services.generation_canvas.check_media import load_check_image
+        from app.services.generation_canvas.check_rechecks import recheck_prompt
+        from app.services.generation_canvas.check_reference_media import (
+            REFERENCE_INSTRUCTIONS, parse_reference_reply, unavailable_reference,
+        )
+
+        item_id, file_id = task.input_snapshot['item_id'], observation['file_id']
+        image_url = await load_check_image(self.sessions, task.project_id, file_id)
+        if image_url is None:
+            return unavailable_reference(item_id)
+        context = {key: observation[key] for key in ('requirement', 'purposes', 'context') if observation.get(key)}
+        instructions, context = recheck_prompt(REFERENCE_INSTRUCTIONS, context, task.input_snapshot)
+        messages = [SystemMessage(content=instructions), HumanMessage(content=[
+            {'type': 'text', 'text': json.dumps(context, ensure_ascii=False)},
+            {'type': 'image_url', 'image_url': {'url': image_url}},
+        ])]
+        reply = await self._frozen_text_model(task).ainvoke(messages)
+        return parse_reference_reply(item_id, observation, reply.content)
+
+    async def _canvas_product_visual(self, task: Task, observation: dict):
+        """Read the fixed image or one actual decoded video frame, plus a required reference."""
+        import json
+        from app.services.generation_canvas.check_media import load_check_image, load_check_video_frame
+        from app.services.generation_canvas.check_rechecks import original_media_observation, recheck_prompt
+        from app.services.generation_canvas.check_product_visual import (
+            VISUAL_PRODUCT_INSTRUCTIONS, parse_product_visual, unavailable_visual_results,
+        )
+
+        file_id, modality = observation['file_id'], observation['modality']
+        at_ms = None
+        if modality == 'video':
+            frame = await load_check_video_frame(self.sessions, task.project_id, file_id, observation['frame_edge'])
+            image, at_ms = frame if frame else (None, None)
+        else:
+            image = await load_check_image(self.sessions, task.project_id, file_id)
+        if image is None:
+            return unavailable_visual_results(observation, '固定产物的画面无法读取，本项未观察到媒体。')
+        previous_frame = original_media_observation(task.input_snapshot, file_id).get('frame_at_ms')
+        if previous_frame is not None and at_ms != previous_frame:
+            return unavailable_visual_results(observation, '无法重新定位原报告的静帧时刻，未提交替代画面。')
+        images = [image]
+        reference_id = observation['reference_file_id']
+        if reference_id:
+            reference = await load_check_image(self.sessions, task.project_id, reference_id)
+            if reference is None:
+                return unavailable_visual_results(observation, '原生成依据的对照图片无法读取，本项未观察到媒体。')
+            images.append(reference)
+        context = {'requirements': observation['requirements'], 'frame_at_ms': at_ms,
+                   'incomplete': observation['incomplete']}
+        instructions, context = recheck_prompt(VISUAL_PRODUCT_INSTRUCTIONS, context, task.input_snapshot)
+        content = [{'type': 'text', 'text': json.dumps(context, ensure_ascii=False)}]
+        content += [{'type': 'image_url', 'image_url': {'url': value}} for value in images]
+        messages = [SystemMessage(content=instructions), HumanMessage(content=content)]
+        reply = await self._frozen_text_model(task).ainvoke(messages)
+        return parse_product_visual(observation, reply.content, at_ms)
+
+    async def _canvas_product_video(self, task: Task, observation: dict):
+        """Submit one actual audio-free video and validate returned temporal evidence."""
+        import json
+        from app.services.generation_canvas.check_media import load_check_video_sequence
+        from app.services.generation_canvas.check_rechecks import original_media_observation, recheck_prompt
+        from app.services.generation_canvas.check_product_video import (
+            VIDEO_PRODUCT_INSTRUCTIONS, parse_product_video, unavailable_video_results,
+        )
+
+        sequence = await load_check_video_sequence(self.sessions, task.project_id, observation['file_id'])
+        if sequence is None:
+            return unavailable_video_results(observation, '无法读取有可核对时间依据的视频序列，未观察动作过程。')
+        previous_range = original_media_observation(task.input_snapshot, observation['file_id']).get('video_range')
+        if previous_range and previous_range != {
+            'start_ms': sequence.start_ms, 'end_ms': sequence.end_ms, 'sampling_fps': observation['sampling_fps'],
+        }:
+            return unavailable_video_results(observation, '无法重新定位原报告的连续视频区间，未提交替代片段。')
+        context = {'requirements': observation['requirements'], 'duration_ms': sequence.end_ms - sequence.start_ms,
+                   'incomplete': observation['incomplete']}
+        instructions, context = recheck_prompt(VIDEO_PRODUCT_INSTRUCTIONS, context, task.input_snapshot)
+        content = [
+            {'type': 'text', 'text': json.dumps(context, ensure_ascii=False)},
+            {'type': 'video_url', 'video_url': {'url': sequence.data_url}, 'fps': observation['sampling_fps']},
+        ]
+        messages = [SystemMessage(content=instructions), HumanMessage(content=content)]
+        reply = await self._frozen_text_model(task).ainvoke(messages)
+        return parse_product_video(observation, reply.content, sequence)
+
+    async def _canvas_text(self, task: Task) -> None:
+        """Use the admitted private config and persist chunks in short transactions."""
+        llm = self._frozen_text_model(task)
+        roles = {'system': SystemMessage, 'user': HumanMessage, 'assistant': AIMessage}
+        messages = [roles[item['role']](content=item['content']) for item in sorted(
+            task.input_snapshot['operation_input']['messages'], key=lambda item: item['sequence'])]
+        text = ''
+        async for chunk in llm.astream(messages):
+            content = chunk.content
+            if isinstance(content, list):
+                content = ''.join(item.get('text', '') for item in content if isinstance(item, dict))
+            if not isinstance(content, str) or not content:
+                continue
+            async with self.sessions() as db:
+                active = await TaskService(db).append_canvas_text(task.id, content)
+                await db.commit()
+            if not active:
+                return
+            text += content
+        if not text.strip():
+            raise ProviderDataError('text_result_empty')
+        async with self.sessions() as db:
+            await TaskService(db).finish(task.id, result={'text': text, 'model_id': task.input_snapshot['model_id']})
+            await db.commit()
+
+    async def _run_script(self, task: Task, llm, args: dict, stopped: Event, *, execute=None):
+        """等待超时不代表线程退出；线程实际结束前继续占用文本名额。"""
+        if task.kind == 'directing_storyboard' and execute is None:
+            loop = asyncio.get_running_loop()
+            async def checkpoint_structure(saved):
+                async with self.sessions() as db:
+                    return await self._save_storyboard_checkpoint(db, task, {'storyboard_structure': saved}, 'repairing_structure')
+            def checkpoint(saved):
+                pending = asyncio.run_coroutine_threadsafe(checkpoint_structure(saved), loop)
+                try:
+                    ready = pending.result(timeout=10)
+                except TimeoutError as error:
+                    pending.cancel()
+                    failure = DirectingOutputError('结构纠错保存超时，请稍后重试')
+                    failure.storyboard_structure = saved
+                    raise failure from error
+                if not ready:
+                    raise DirectingOutputError('任务已取消，停止结构纠错')
+            args = {**args, 'structure_checkpoint': checkpoint}
+        future = asyncio.wrap_future(self.text_pool.submit(execute, llm, args) if execute else
+                                     self.text_pool.submit(generate_script_result, task.kind, llm, args))
+        self.text_threads[task.id] = future
+
+        def done(completed):
+            """在线程真正结束后释放名额，并消费停止后到达的异常。"""
+            self.text_threads.pop(task.id, None)
+            if not completed.cancelled():
+                completed.exception()
+
+        future.add_done_callback(done)
+        try:
+            return await asyncio.shield(future)
+        finally:
+            stopped.set()
+
+    async def _fail(self, task_id: str, code: str, message: str, *, result: dict | None = None) -> None:
+        """所有错误均经统一终态裁决，不覆盖已经提交的成功或取消。"""
+        async with self.sessions() as db:
+            current = await db.get(Task, task_id)
+            if result and (current.result or {}).get('review_state') == 'pending':
+                result = {**current.result, **result}
+            await TaskService(db).finish(task_id, error_code=code, error=message, result=result)
+            await db.commit()
+
+    @staticmethod
+    def _error_message(error: Exception) -> str:
+        """保存稳定且不含上游正文、URL 或凭据的错误摘要。"""
+        logging.getLogger(__name__).error("任务失败堆栈", exc_info=error)  # 本地位调试：保留完整堆栈
+        if isinstance(error, (ProviderDataError, DirectingOutputError, UnsupportedModelInput)):
+            return str(error)
+        if isinstance(error, APIStatusError):
+            if error.code == "AllocationQuota.FreeTierOnly":
+                return "模型免费额度已耗尽，且供应商开启了仅使用免费额度；请恢复额度或选择其他模型"
+            return f"模型请求失败，HTTP {error.status_code}"
+        if isinstance(error, httpx.HTTPStatusError):
+            return f"供应商请求失败，HTTP {error.response.status_code}"
+        if isinstance(error, (TimeoutError, APITimeoutError)):
+            return "请求或执行超时"
+        return f"任务处理失败：{type(error).__name__}"
+
+
+async def main() -> None:
+    """命令行入口，停止信号只结束本地工作，不重新提交远端生成。"""
+    audit = logging.getLogger(ORPHAN_AUDIT_LOGGER)
+    audit.setLevel(logging.INFO)
+    if not audit.hasHandlers():
+        audit.addHandler(logging.StreamHandler())
+    worker = TaskWorker()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        asyncio.get_running_loop().add_signal_handler(sig, worker.stopping.set)
+    try:
+        with process_identity('worker', worker_id=worker.worker_id):
+            await worker.run()
+    finally:
+        await close_db()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

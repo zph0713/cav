@@ -1,0 +1,38 @@
+{
+  "title": "Jellyfish",
+  "subtitle": "AI Short-form Studio",
+  "welcome": "Welcome to Jellyfish",
+  "brandHome": "Jellyfish Home",
+  "accountMenu": "User and language settings",
+  "languageMenu": "Language",
+  "primaryNavigation": "Main navigation",
+  "appearance": {
+    "label": "Appearance",
+    "mist": "Mist Blue Gradient",
+    "solid": "Mist Blue Solid"
+  },
+  "canvasAppearance": {
+    "label": "Canvas appearance",
+    "follow": "Follow site",
+    "dark": "Classic dark",
+    "mist": "Mist Blue Gradient",
+    "solid": "Mist Blue Solid"
+},
+  "menu": {
+    "home": "Home",
+    "canvases": "Canvas",
+    "projects": "Projects",
+    "management": "Management",
+    "lab": "Lab",
+    "settings": "Settings"
+  },
+  "user": {
+    "profile": "Profile",
+    "logout": "Logout"
+  },
+  "lang": {
+    "zh": "简体中文",
+    "en": "English"
+  }
+}
+

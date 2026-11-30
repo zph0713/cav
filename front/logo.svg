@@ -1,0 +1,21 @@
+<svg width="200" height="200" viewBox="0 0 200 200" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="gradient_jellyfish" x1="100" y1="20" x2="100" y2="180" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0891B2" />
+      <stop offset="0.5" stop-color="#7C3AED" />
+      <stop offset="1" stop-color="#BE185D" />
+    </linearGradient>
+  </defs>
+
+  <g stroke="url(#gradient_jellyfish)" stroke-width="9" fill="none" stroke-linecap="round">
+    <path d="M100,30 C60,30 30,60 30,100 C30,120 40,135 60,135 C70,135 80,130 90,130 C100,130 110,135 120,135 C140,135 170,120 170,100 C170,60 140,30 100,30 Z"/>
+
+    <g stroke-width="7">
+      <path d="M70,135 Q75,160 65,185" />
+      <path d="M85,133 Q90,165 80,190" />
+      <path d="M100,130 Q100,170 100,195" />
+      <path d="M115,133 Q110,165 120,190" />
+      <path d="M130,135 Q125,160 135,185" />
+    </g>
+  </g>
+</svg>

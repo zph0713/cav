@@ -1,0 +1,23 @@
+# 依赖与构建产物
+**/node_modules
+**/.venv
+**/__pycache__
+**/*.pyc
+front/dist
+front/test-results
+front/.output
+
+# 本地运行时数据（不入库）
+data/
+files/
+gateway-data/
+mock/
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+
+# 密钥与配置
+**/.env
+.env
+node.tar.gz

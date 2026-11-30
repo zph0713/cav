@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+# Local commits and CI share the same first-line validator.
+repo_root=$(git rev-parse --show-toplevel) || exit 1
+exec node "$repo_root/scripts/check-commit-subject.mjs" --message-file "$1"

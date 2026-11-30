@@ -1,0 +1,121 @@
+import { useEffect, useRef, useState } from 'react'
+import { Avatar, Button, ConfigProvider, Dropdown } from 'antd'
+import { CheckOutlined, UserOutlined } from '@ant-design/icons'
+import { Link, Outlet, useLocation, useMatches, useNavigate } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
+import brandLogo from '../../logo.svg'
+import { appearances, useAppStore } from '../store/useAppStore'
+import { TaskCenter } from '../pages/aiStudio/components/TaskCenter'
+import { TaskRuntimeProvider } from '../pages/aiStudio/components/TaskRuntimeProvider'
+import { ProjectNavigation } from '../pages/aiStudio/project/ProjectWorkbench/ProjectNavigation'
+import { useLastManagementPage } from './useLastManagementPage'
+import { AppearancePreview } from './AppearancePreview'
+import { activeMainNavigation, mainNavigation } from './navigation'
+import { useNavigationTitles } from './pageTitle'
+import './shell.css'
+
+const projectQueryStorageKey = 'jellyfish_project_list_query'
+
+const ordinaryPageTheme = {
+  token: {
+    colorPrimary: '#245FC5', colorPrimaryBg: '#E4EDFB', colorBgLayout: '#F7F8FB',
+    colorText: '#263244', colorTextSecondary: '#536174',
+  },
+}
+
+/** 普通路由的导航与主题在独立画布之外应用。 */
+function OrdinaryLayout() {
+  const { t, i18n } = useTranslation('layout')
+  const { pathname, search } = useLocation()
+  const projectId = useMatches().find(match => match.id === 'project-navigation')?.params.projectId
+  const navigate = useNavigate()
+  const user = useAppStore(state => state.user)
+  const language = i18n.resolvedLanguage ?? 'zh-CN'
+  const appearance = useAppStore(state => state.appearance)
+  const setAppearance = useAppStore(state => state.setAppearance)
+  const accountButton = useRef<HTMLButtonElement>(null)
+  const [accountOpen, setAccountOpen] = useState(false)
+  useEffect(() => {
+    if (!accountOpen) return
+    const restoreOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      setAccountOpen(false)
+      requestAnimationFrame(() => accountButton.current?.focus())
+    }
+    window.addEventListener('keydown', restoreOnEscape, true)
+    return () => window.removeEventListener('keydown', restoreOnEscape, true)
+  }, [accountOpen])
+  const titles = useNavigationTitles()
+  const projectIndex = !!projectId && pathname.split('/').filter(Boolean).length === 2
+  const activeNavigation = activeMainNavigation(pathname)
+  const lastManagementPage = useLastManagementPage(pathname)
+  const [lastProjectQuery, setLastProjectQuery] = useState(() => {
+    try {
+      return sessionStorage.getItem(projectQueryStorageKey) ?? ''
+    } catch {
+      return ''
+    }
+  })
+  useEffect(() => {
+    if (pathname !== '/projects') return
+    setLastProjectQuery(search)
+    try {
+      sessionStorage.setItem(projectQueryStorageKey, search)
+    } catch {
+      // 当前会话仍可使用内存中的查询条件。
+    }
+  }, [pathname, search])
+  const projectsLink = projectId ? { pathname: '/projects', search: lastProjectQuery } : '/projects'
+  const routeContent = <main className="app-route-viewport" id="main-content">
+    <Outlet />
+  </main>
+
+  return <ConfigProvider theme={ordinaryPageTheme}>
+    <div className="app-shell" data-appearance={appearance}>
+      <header className="app-topbar">
+        <Link to="/" className="app-brand" aria-label={t('brandHome')}><img src={brandLogo} alt="" /><span>Jellyfish</span></Link>
+        <nav aria-label={t('primaryNavigation')} className="app-primary-navigation">
+          {mainNavigation.map(item => <Link key={item.key} to={item.key === 'management' ? lastManagementPage : item.key === 'projects' ? projectsLink : item.to} className="app-nav-link" aria-current={activeNavigation === item.key ? 'page' : undefined}>{t(`menu.${item.key}`)}</Link>)}
+        </nav>
+        <div className="app-global-actions">
+          <TaskCenter />
+          <Dropdown classNames={{ root: "app-context-menu" }} trigger={['click']} placement="bottomRight" autoFocus open={accountOpen} onOpenChange={setAccountOpen} menu={{ selectable: true, selectedKeys: [language, appearance], onClick: () => setAccountOpen(false), items: [
+            { key: 'user', label: `${user.name} · ${t(`settings:roleOptions.${user.role}`)}`, disabled: true },
+            { key: 'settings', label: t('user.profile'), onClick: () => navigate('/settings') },
+            { type: 'divider' },
+            { type: 'group', key: 'appearance', label: t('appearance.label'), children: appearances.map(value => ({
+              key: value,
+              role: 'menuitemradio',
+              'aria-checked': value === appearance,
+              label: <span className="app-appearance-menu-option">
+                <AppearancePreview appearance={value} />
+                {appearance === value && <CheckOutlined aria-hidden />}
+              </span>,
+              onClick: () => {
+                setAppearance(value)
+                // 等菜单关闭后再交还焦点，避免同一次 Enter 重新打开菜单。
+                requestAnimationFrame(() => accountButton.current?.focus())
+              },
+            })) },
+            { type: 'divider' },
+            { type: 'group', key: 'language', label: t('languageMenu'), children: [
+              { key: 'zh-CN', label: t('lang.zh'), onClick: () => void i18n.changeLanguage('zh-CN') },
+              { key: 'en-US', label: t('lang.en'), onClick: () => void i18n.changeLanguage('en-US') },
+            ] },
+          ] }}><Button ref={accountButton} type="text" className="app-account" aria-label={t('accountMenu')} aria-haspopup="menu" aria-expanded={accountOpen}><Avatar size={28} icon={<UserOutlined />} /></Button></Dropdown>
+        </div>
+      </header>
+      {projectId ? <div className="app-project-frame">
+        <ProjectNavigation key={projectId} projectId={projectId} projectName={projectIndex ? titles.page : titles.project} />
+        {routeContent}
+      </div> : routeContent}
+    </div>
+  </ConfigProvider>
+}
+
+/** 路由切换时保留同一个任务运行时，包括进出独立画布。 */
+export default function MainLayout() {
+  const { pathname } = useLocation()
+  const standaloneCanvas = /^\/canvases\/[^/]+\/?$/.test(pathname) || /^\/projects\/[^/]+\/chapters\/[^/]+\/sequences\/[^/]+(?:\/canvas-workbench)?\/?$/.test(pathname)
+  return <TaskRuntimeProvider>{standaloneCanvas ? <Outlet /> : <OrdinaryLayout />}</TaskRuntimeProvider>
+}

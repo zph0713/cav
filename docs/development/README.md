@@ -1,0 +1,95 @@
+# Jellyfish 开发文档
+
+从[本地开发指南](guides/local-development.md)启动开发环境。产品操作见[官网文档](../../site/content/docs/_index.md)。
+
+## 规范
+
+- [开发规范](standards/development.md)
+- [文档规范](standards/documentation.md)
+- [首页与项目列表前端规范](standards/home-project-ui.md)
+- [项目内部页前端规范](standards/project-internal-ui.md)
+- [管理页面前端规范](standards/management-ui.md)
+- [媒体文件展示规范](standards/media-files-ui.md)
+- [实验室前端规范](standards/experiment-lab-ui.md)
+- [工作台前端设计标准](standards/workbench-design.md)
+- [提交规范](standards/commit-convention.md)
+- [代码审查来源索引](standards/review-sources.md)
+
+## 设计
+
+- [章节划分与场次版本设计](design/chapter-and-scene-versions.md)
+- [旧场次设计、生产与交付交互参考](design/scene-production.md)
+- [场次工作台与共同画布设计](design/shared-canvas-workbench.md)
+- [对象参考卡片与资源选用设计](design/scene-object-resource-selection.md)
+- [生成画布首版检查项目录](design/generation-canvas-check-catalog.md)
+- [ComfyUI 多结果与局部执行调研](design/research/comfyui-canvas-research.md)
+
+## 架构
+
+- [项目结构](architecture/project-structure.md)
+- [前端基础布局](architecture/frontend-layout.md)
+- [AI 工作流](architecture/ai-workflow.md)
+- [章节划分架构](architecture/chapter-division.md)
+- [旧场次版本后端契约与历史编辑说明](architecture/scene-versions.md)
+- [场次工作台架构与旧四画布退役范围](architecture/directing-foundation.md#旧四画布退役范围)
+- [场次素材、剪辑与交付后端契约](architecture/directing-edit-delivery.md)
+- [场次固定版本与历史素材契约](architecture/directing-fixed-records.md)
+- [资产图片管理架构](architecture/asset-image-management.md)
+- [生成准备架构](architecture/generation-workspace.md)
+- [生成画布架构与执行边界](architecture/generation-canvas.md)
+- [生成实验室架构](architecture/generation-labs.md)
+- [LLM 默认模型解析](architecture/llm-default-model-resolution.md)
+- [任务执行架构](architecture/task-execution.md)
+- [数据库迁移与系统种子](architecture/database-migrations.md)
+
+## 决策记录
+
+- [独立生成画布的边界与连接契约](adr/0001-independent-generation-canvas.md)
+- [生成画布的组件与协议边界](adr/0002-generation-canvas-protocol-boundaries.md)
+- [生成画布检查卡的范围与职责](adr/0003-generation-canvas-check-cards.md)
+- [声音设计与生成职责](adr/0004-sound-design-and-generation-responsibilities.md)
+- [场次工作台与自由生成共享画布基础](adr/0005-shared-canvas-foundation.md)
+- [项目角色身份与共享资产复用](adr/0006-project-character-and-shared-assets.md)
+- [项目专属资源与独立入库副本（已实施，部分规则由 ADR 0008 调整）](adr/0007-project-resource-ownership-and-library-copies.md)
+- [图片来源资源与独立项目导入](adr/0008-image-source-resources-and-project-imports.md)
+- [场次对象身份引用与生产用图分离](adr/0009-scene-object-resource-references.md)
+- [生成画布独立归属与场次隔离](adr/0010-independent-canvas-ownership.md)
+- [原文异常修复与补充解释的边界](adr/0011-chapter-source-explanations.md)
+- [分镜生成前拍摄准备的归属与固定采用（历史决策）](adr/0012-pre-generation-shooting-preparation.md)
+- [拍摄解释按章节原文版本维护](adr/0013-chapter-shooting-explanations.md)
+- [退役旧场次版本 HTTP 接口](adr/0014-retire-scene-version-api.md)
+- [自由画布与分镜画布共用 Deep Agents 助手](adr/0015-canvas-assistant-harness.md)
+- [双画布助手的专业技能与批量修改提案](adr/0016-canvas-assistant-skills-and-change-proposals.md)
+- [实验室与画布助手共用交互会话协议](adr/0017-interaction-session-protocol.md)
+- [画布能力协议与独立审批](adr/0018-canvas-capabilities-and-approval.md)
+- [通过 MCP 暴露统一画布协议](adr/0019-unified-canvas-mcp.md)
+- [模型供应商协议与能力声明](adr/0020-model-provider-protocol.md)
+- [实验室多模态聊天与单模态试模](adr/0021-experiment-chat-and-model-trials.md)
+
+## 开发与维护指南
+
+- [本地开发](guides/local-development.md)
+- [贡献指南](guides/contributing.md)
+- [前端说明](guides/frontend.md)
+- [后端说明](guides/backend.md)
+- [OpenAPI](guides/openapi.md)
+- [LLM 供应商注册与扩展](guides/llm-provider-registration.md)
+- [旧场次版本 graph 契约与接入参考](guides/canvas-graph.md)
+- [运行与排查异步任务](guides/task-operations.md)
+- [数据库升级与回退](guides/database-upgrade.md)
+- [旧版身份参考存量整理（历史参考）](guides/identity-reference-cleanup.md)
+- [站点维护](../../site/README.md)
+
+## 技术参考
+
+- [接口与 OpenAPI](reference/api.md)
+- [旧四画布退役清单（接口、函数与类、测试、文件）](reference/four-canvas-retirement/README.md)
+- [数据模型](reference/data-model.md)
+- [环境变量](reference/env.md)
+- [六部门专业输出契约](reference/six-department-contracts.md)
+
+## 技能配置
+
+- [任务系统](../agents/issue-tracker.md)
+- [分诊标签](../agents/triage-labels.md)
+- [领域文档位置](../agents/domain.md)

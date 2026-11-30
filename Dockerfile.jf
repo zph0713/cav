@@ -1,0 +1,55 @@
+# Jellyfish 本地构建（单容器：后端 + 前端静态托管 + 本地文件存储）
+# 底座复用本机 drama-studio:local（Python 3.11 + ffmpeg），前端用内置 node 22 构建
+# syntax=docker/dockerfile:1
+
+FROM drama-studio:local AS front-build
+USER root
+COPY node.tar.gz /tmp/node.tar.gz
+RUN tar -xzf /tmp/node.tar.gz -C /usr/local --strip-components=1 && rm -f /tmp/node.tar.gz \
+ && node -v && npm -v
+RUN npm i -g pnpm@9.15.9 --registry=https://registry.npmmirror.com >/dev/null \
+ && pnpm -v
+WORKDIR /build/front
+COPY front/package.json front/pnpm-lock.yaml ./
+RUN pnpm config set registry https://registry.npmmirror.com \
+ && pnpm install --frozen-lockfile
+COPY front/ ./
+RUN pnpm build
+# 运行时配置：同源部署，API 走相对路径 /api
+RUN printf 'window.__ENV = window.__ENV || {};\nwindow.__ENV.BACKEND_URL = window.location.origin;\n' > dist/env.js \
+ && cat dist/env.js
+
+FROM drama-studio:local AS backend-build
+USER root
+ENV UV_CACHE_DIR=/root/.cache/uv \
+    UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+RUN pip3 install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple uv >/dev/null && uv --version
+WORKDIR /app
+COPY backend/pyproject.toml backend/uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+COPY backend/ ./
+RUN uv sync --frozen --no-dev
+
+FROM drama-studio:local
+USER root
+ENV TZ=Asia/Shanghai \
+    PYTHONUNBUFFERED=1 \
+    PATH=/app/.venv/bin:$PATH \
+    STORAGE_BACKEND=local \
+    FILE_ROOT=/data/files \
+    FILE_PUBLIC_BASE_URL=/files \
+    FRONTEND_DIST=/app/front-dist \
+    DATABASE_URL=sqlite+aiosqlite:////data/jellyfish.db \
+    MCP_ENABLED=false
+WORKDIR /app
+COPY --from=backend-build /app/.venv /app/.venv
+# uv 自带的解释器（venv 里的 python 是指向它的符号链接，必须一并带上）
+COPY --from=backend-build /root/.local/share/uv/python /root/.local/share/uv/python
+COPY backend/ /app/
+COPY --from=front-build /build/front/dist /app/front-dist
+COPY entrypoint.jf.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh && mkdir -p /data/files
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s \
+  CMD /app/.venv/bin/python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=4).status==200 else 1)" || exit 1
+CMD ["/app/entrypoint.sh"]

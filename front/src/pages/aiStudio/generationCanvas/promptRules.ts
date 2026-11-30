@@ -1,0 +1,42 @@
+import { designReferences } from './designFieldReferences'
+import type { CanvasDocument, OutputIdentity } from '../../../services/generated'
+import type { GenerationCard, createGraphRules } from './graphRules'
+import { editorPrompt } from './inputBindings'
+import type { EditorPromptDocument as PromptDocument, EditorPromptReference as PromptReference } from './inputBindings'
+export type Candidate = { source: OutputIdentity; token: string; displayLabel?: string; available: boolean; name?: string; fileId?: string | null; adopted?: boolean; disabledReason?: string; inputPorts?: string[] }
+export const sourceKey = (source: OutputIdentity) => JSON.stringify([source.canvas_id, source.card_id, source.port_id, source.object_id || source.position])
+export const referencesIn = (prompt?: PromptDocument): PromptReference[] => (prompt?.segments || []).flatMap(segment => segment.kind === 'reference' ? [segment] : segment.kind === 'instruction' ? segment.references || [] : [])
+export function referenceIssue(document: CanvasDocument, _receiver: GenerationCard, source: OutputIdentity, candidates: Candidate[] = []) {
+  if (source.canvas_id !== document.id) return '来源属于其他画布'
+  const item = candidates.find(candidate => sourceKey(candidate.source) === sourceKey(source))
+  return !item ? '来源未连接' : !item.available ? item.disabledReason || '来源输出缺失' : ''
+}
+export type ConnectionBlocker = { message: string; cardId: string; segmentId: string; referenceId: string }
+/** 收集保留消费者的依赖；未提供断线策略时，所有实际采用均受保护。 */
+export function referenceProtection(document: CanvasDocument, disconnectPolicy: ReturnType<typeof createGraphRules>['connectionPolicy'] | undefined, sourceCard: string, receiverId?: string, removedConsumers: string[] = [], result?: Pick<OutputIdentity, 'port_id' | 'position'>) {
+  const blockers: ConnectionBlocker[] = []
+  const add = (cardId: string, id: string, message: string, segmentId = id) => {
+    if (!blockers.some(item => item.cardId === cardId && item.referenceId === id)) blockers.push({ cardId, segmentId, referenceId: id, message })
+  }
+  const matches = (source: OutputIdentity | null | undefined) => source?.canvas_id === document.id
+    && source.card_id === sourceCard && (!result || source.port_id === result.port_id && source.position === result.position)
+  for (const card of document.cards || []) {
+    if (removedConsumers.includes(card.id) || receiverId && card.id !== receiverId) continue
+    if (!result && 'frame_target' in card && card.frame_target?.card_id === sourceCard) add(card.id, 'frame_target', '请先解除构图的运镜关联')
+    for (const { reference, field } of designReferences(card)) if (matches(reference.source)) add(card.id, reference.id, `请先清理 ${card.id} 的参数引用 ${field}`)
+    if ('name_binding' in card && matches(card.name_binding)) add(card.id, 'name', '请先取消已采用的名称关联')
+    if ('image_binding' in card && matches(card.image_binding?.source)) add(card.id, 'image', '请先取消或替换已采用主图来源')
+    if ('examples' in card) for (const example of card.examples || []) {
+      if (matches(example.source)) add(card.id, example.id, '请先取消示例关联')
+    }
+    for (const binding of 'input_bindings' in card ? card.input_bindings || [] : []) {
+      if (!matches(binding.source)) continue
+      const refs = referencesIn(editorPrompt(card)).filter(reference => reference.binding_id === binding.id)
+      const rule = disconnectPolicy?.(document, { id: '', source_card: sourceCard, source_port: binding.source.port_id, target_card: card.id, target_port: binding.input_port })
+      if (!refs.length && rule?.disconnect === 'release') continue
+      if (refs.length) for (const ref of refs) add(card.id, ref.id, `请先清理 ${card.id} 的引用 ${ref.id}`)
+      else add(card.id, binding.id, '请先清理 ' + card.id + ' 的实际输入绑定 ' + binding.id)
+    }
+  }
+  return blockers.length ? { ...blockers[0], message: blockers.map(item => item.message).join('；'), blockers } : undefined
+}

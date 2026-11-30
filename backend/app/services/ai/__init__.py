@@ -53,7 +53,13 @@ async def invoke_text(
     if model is None:
         raise HTTPException(status_code=404, detail="文本模型不存在")
     try:
-        chat = await build_text_chat_model(db, model_id=resolved)
+        # 文本生成是长任务（章节原文可能要 1-2 分钟），把请求超时放宽到 300 秒；
+        # 上游默认 30 秒，长文会读超时(httpx.ReadTimeout)。
+        def _long_timeout(params: dict) -> None:
+            params["timeout"] = 300
+            params["request_timeout"] = 300
+
+        chat = await build_text_chat_model(db, model_id=resolved, configure=_long_timeout)
         result = await chat.ainvoke([SystemMessage(content=system), HumanMessage(content=user)])
     except HTTPException:
         raise

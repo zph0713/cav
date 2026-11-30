@@ -401,7 +401,7 @@ export default function ProvidersTab({ header }: { header: ReactNode }) {
       </>}
       help={providerEditing ? uiText("留空则不修改") : undefined}
     >
-      <Input.Password placeholder="AK" disabled={credentialsLoading} />
+      <Input.Password placeholder={uiText("API Key，例如 sk-...")} disabled={credentialsLoading} />
     </Form.Item>
   )
   const apiSecret = (
@@ -544,7 +544,7 @@ export default function ProvidersTab({ header }: { header: ReactNode }) {
           </section>
           <section className="project-settings-group">
             <h2>{uiText("访问凭据")}</h2>
-            <div className="project-settings-short-fields">{apiKey}{apiSecret}</div>
+            <div className="project-settings-short-fields">{selectedSpec?.requires_api_key !== false && apiKey}{selectedSpec?.requires_api_secret && apiSecret}</div>
           </section>
         </Form>
       </ResourceEditorFrame>}

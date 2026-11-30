@@ -521,6 +521,22 @@ def health():
             "models": list(MODELS), "tasks": len(TASKS)}
 
 
+def _describe_recipe(r: dict) -> str:
+    """给前端模型卡片看的一行说明：底模 + LoRA + 采样。"""
+    b = r.get("base") or {}
+    base = b.get("name") or b.get("high") or "?"
+    base = base.replace(".safetensors", "")
+    parts = [f"底模 {base}"]
+    loras = r.get("loras") or []
+    if loras:
+        parts.append("LoRA " + " + ".join(
+            f"{str(l.get('name','')).replace('.safetensors','')}({l.get('strength', 1.0)})" for l in loras))
+    s = r.get("sampling") or {}
+    if s.get("steps"):
+        parts.append(f"{s['steps']} 步 / CFG {s.get('cfg', '-')}")
+    return " · ".join(parts)
+
+
 @app.get("/v1/models")
 def list_models():
     items = []
@@ -533,6 +549,7 @@ def list_models():
             "kind": cat, "label": r.get("label", pid),
             "base": (r.get("base") or {}).get("name") or (r.get("base") or {}).get("high"),
             "loras": [l.get("name") for l in (r.get("loras") or [])],
+            "description": _describe_recipe(r),
         })
     return {"object": "list", "data": items}
 

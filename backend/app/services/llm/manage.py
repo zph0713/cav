@@ -239,6 +239,7 @@ async def list_models_paginated(
     *,
     provider_id: str | None,
     category: ModelCategoryKey | None,
+    categories: list[ModelCategoryKey] | None = None,
     q: str | None,
     order: str | None,
     is_desc: bool,
@@ -252,6 +253,8 @@ async def list_models_paginated(
         stmt = stmt.where(Model.provider_id == provider_id)
     if category is not None:
         stmt = stmt.where(Model.category == category)
+    elif categories:
+        stmt = stmt.where(Model.category.in_(list(categories)))
     stmt = apply_keyword_filter(stmt, q=q, fields=[Model.name, Model.description])
     stmt = apply_order(
         stmt,

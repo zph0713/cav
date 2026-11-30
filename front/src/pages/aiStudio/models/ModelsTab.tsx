@@ -26,6 +26,7 @@ import {
   Skeleton,
   message,
   Empty,
+  Segmented,
 } from 'antd'
 import type { TableColumnsType } from 'antd'
 import {
@@ -291,6 +292,8 @@ export default function ModelsTab({ header }: { header: ReactNode }) {
   const [search, setSearch] = useState('')
   const [sortBy, setSortBy] = useState<'updated' | 'name' | 'category'>('updated')
   const [categoryFilter, setCategoryFilter] = useState<ModelCategoryKey | null>(null)
+  // 顶层分组：大语言模型 / 图像·视频（用户要求两类严格分开）
+  const [group, setGroup] = useState<'text' | 'media'>('text')
   const [modelEditorOpen, setModelEditorOpen] = useState(false)
   const initialFields = useRef<Partial<ModelFormValues>>({})
   const pendingName = useRef('')
@@ -319,36 +322,36 @@ export default function ModelsTab({ header }: { header: ReactNode }) {
     let active = true
     setLoading(true)
     setLoadFailed(false)
-    const request = LlmService.listModelsApiV1LlmModelsGet({
-      q: search.trim() || undefined,
-      category: categoryFilter ?? undefined,
-      order: sortBy === 'updated' ? 'updated_at' : sortBy,
-      isDesc: true,
-      page,
-      pageSize: PAGE_SIZE,
-    })
-    void request.then(({ data }) => {
-      if (!active) return
-      if (!data || !Array.isArray(data.items)) {
-        setLoadFailed(true)
-        return
+    const cats: ModelCategoryKey[] = categoryFilter
+      ? [categoryFilter]
+      : group === 'text' ? ['text'] : ['image', 'video']
+    const fetchAll = async () => {
+      const collected: ModelRead[] = []
+      for (const category of cats) {
+        const { data } = await LlmService.listModelsApiV1LlmModelsGet({
+          q: search.trim() || undefined,
+          category,
+          order: sortBy === 'updated' ? 'updated_at' : sortBy,
+          isDesc: true,
+          page: 1,
+          pageSize: 200,
+        })
+        if (!data || !Array.isArray(data.items)) throw new Error('未返回模型列表')
+        collected.push(...data.items)
       }
-      const total = data.pagination?.total
-      setResult({
-        models: data.items,
-        total: Number.isSafeInteger(total) && total >= 0 ? total : undefined,
-        page,
-      })
+      return collected
+    }
+    void fetchAll().then(items => {
+      if (!active) return
+      const start = (page - 1) * PAGE_SIZE
+      setResult({ models: items.slice(start, start + PAGE_SIZE), total: items.length, page })
     }).catch(() => {
       if (active) setLoadFailed(true)
     }).finally(() => {
       if (active) setLoading(false)
     })
-    return () => {
-      active = false
-      request.cancel()
-    }
-  }, [categoryFilter, page, revision, search, sortBy])
+    return () => { active = false }
+  }, [categoryFilter, group, page, revision, search, sortBy])
 
   useEffect(() => {
     let active = true
@@ -717,6 +720,15 @@ export default function ModelsTab({ header }: { header: ReactNode }) {
       {header}
       <PageToolbar className="management-toolbar">
         <div className="management-tools">
+          <Segmented
+            aria-label={uiText("模型分组")}
+            value={group}
+            onChange={value => { setGroup(value as 'text' | 'media'); setCategoryFilter(null); setPage(1) }}
+            options={[
+              { label: uiText("大语言模型"), value: 'text' },
+              { label: uiText("图像 · 视频模型"), value: 'media' },
+            ]}
+          />
           <Input
             aria-label={uiText("搜索模型")}
             prefix={<SearchOutlined />}

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.contracts.model_capabilities import (
@@ -237,6 +237,26 @@ async def delete_provider(
     return empty_response()
 
 
+@router.get(
+    "/comfy/inventory",
+    response_model=ApiResponse[dict],
+    summary="读取本地 ComfyUI 的底模 / LoRA 清单与兼容关系",
+)
+async def get_comfy_inventory() -> ApiResponse[dict]:
+    """转发到本地 ComfyUI 网关，避免浏览器直连容器网络。"""
+    import httpx
+    from app.config import settings
+    url = settings.comfy_gateway_url.rstrip("/") + "/v1/inventory"
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            data = resp.json()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail=f"本地 ComfyUI 网关不可用：{exc}") from exc
+    return success_response(data)
+
+
 # ---------- Model ----------
 
 
@@ -249,6 +269,7 @@ async def list_models(
     db: AsyncSession = Depends(get_db),
     provider_id: str | None = Query(None, description="按供应商过滤"),
     category: ModelCategoryKey | None = Query(None, description="按模型类别过滤"),
+    categories: list[ModelCategoryKey] | None = Query(None, description="按多个模型类别过滤（如 image,video）"),
     q: str | None = Query(None, description="关键字，过滤 name/description"),
     order: str | None = Query(None, description="排序字段：name, category, created_at, updated_at"),
     is_desc: bool = Query(False, description="是否倒序"),
@@ -259,6 +280,7 @@ async def list_models(
         db,
         provider_id=provider_id,
         category=category,
+        categories=categories,
         q=q,
         order=order,
         is_desc=is_desc,

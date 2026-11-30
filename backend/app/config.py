@@ -72,6 +72,8 @@ class Settings(BaseSettings):
     file_public_base_url: str | None = None
     # 可选：Vite 构建产物目录；设置后由后端直接托管前端（单容器部署）
     frontend_dist: str | None = None
+    # 本地 ComfyUI 网关地址（用于读取底模/LoRA 清单）
+    comfy_gateway_url: str = "http://172.17.0.1:7862"
 
 
 

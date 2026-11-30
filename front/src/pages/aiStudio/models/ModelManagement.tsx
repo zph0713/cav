@@ -4,6 +4,7 @@ import { Tabs } from 'antd'
 import ProvidersTab from './ProvidersTab'
 import ModelsTab from './ModelsTab'
 import SettingsTab from './SettingsTab'
+import ComfyInventoryTab from './ComfyInventoryTab'
 import { PageToolbar, WorkspaceLayout } from '../../../components'
 
 export default function ModelManagement() {
@@ -26,6 +27,7 @@ export default function ModelManagement() {
           { key: 'providers', label: uiText("供应商") },
           { key: 'models', label: uiText("模型") },
           { key: 'settings', label: uiText("运行设置") },
+          { key: 'comfy', label: uiText("ComfyUI 模型清单") },
         ]}
       />
     </PageToolbar>
@@ -36,6 +38,7 @@ export default function ModelManagement() {
       {activeTab === 'providers' && <ProvidersTab header={header} />}
       {activeTab === 'models' && <ModelsTab header={header} />}
       {activeTab === 'settings' && <>{header}<SettingsTab onOpenModels={() => selectTab('models')} /></>}
+      {activeTab === 'comfy' && <ComfyInventoryTab header={header} />}
     </WorkspaceLayout>
   )
 }

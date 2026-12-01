@@ -98,6 +98,7 @@ class CharacterBase(BaseModel):
     name: str = Field(..., description="角色名称")
     description: str = Field("", description="角色描述")
     actor_id: str | None = Field(None, description="关联演员：出图时取该演员的照片与设定作为基础")
+    profile: dict = Field(default_factory=dict, description="角色档案：人物关系/性格/职业/内心倾向/兴趣/特殊背景")
     style: ProjectStyle = Field(ProjectStyle.real_people_city, description="题材/风格")
     visual_style: ProjectVisualStyle = Field(ProjectVisualStyle.live_action, description="画面表现形式（现实/动漫等）")
 
@@ -137,6 +138,8 @@ class CharacterUpdate(BaseModel):
     details_editable: bool | None = None
     name: str | None = None
     description: str | None = None
+    actor_id: str | None = None
+    profile: dict | None = None
     style: ProjectStyle | None = None
     visual_style: ProjectVisualStyle | None = None
 

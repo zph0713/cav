@@ -180,6 +180,7 @@ async def update_entity(
     """解析分类请求，交由业务服务验证路径类别并处理实体。"""
     service = StudioEntitiesService(db)
     payload = await service.update_entity(entity_type=entity_type, entity_id=entity_id, body=body.model_dump(exclude_unset=True))
+    await db.commit()  # 保存后前端立刻回读，必须提交完再返回
     return success_response(payload)
 
 

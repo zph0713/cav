@@ -14,6 +14,7 @@ import { ResourceReferencePage } from './ResourceReferencePage'
 import { buildFileDownloadUrl } from '../utils'
 import { readResourceImages } from '../resourceImages'
 import { assetAdapters } from '../assetAdapters'
+import { AssetDrawModal } from './AssetDrawModal'
 import { useWorkspaceDraft, useWorkspaceDraftStatus } from '../../directing/WorkspaceDrafts'
 import { apiErrorMessage } from '../../../../services/apiErrorMessage'
 import { ResourceAnalysis } from './ResourceAnalysis'
@@ -65,6 +66,8 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
   const openingUnsaved = openingDetails && !resource?.details_editable
   const detailsLocked = (!!resource?.source_character_id || resource?.origin === 'upload') && !resource?.details_editable && !openingDetails
   const [actorId, setActorId] = useState<string | undefined>(undefined)
+  const [drawOpen, setDrawOpen] = useState(false)
+  const [profile, setProfile] = useState<Record<string, string>>({})
   const [actorOptions, setActorOptions] = useState<{ value: string; label: string }[]>([])
   useEffect(() => {
     if (kind !== 'character') return
@@ -165,7 +168,7 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
   const title = resource?.name ?? (assetId ? uiText("{{label}}详情", { label: uiText(labels[kind]) }) : uiText("新建{{label}}", { label: uiText(labels[kind]) }))
   // 当前 rc-drawer 版本不透传 aria-label，给实际 dialog 补齐可访问名称。
   useEffect(() => { document.getElementById(drawerId)?.setAttribute('aria-label', title) }, [drawerId, title])
-  const payload = useMemo(() => imageBased ? { name: name.trim() } : ({ name: name.trim(), ...(kind === 'character' ? { description, actor_id: actorId ?? null } : { ...facts, supplementary_info: description }),
+  const payload = useMemo(() => imageBased ? { name: name.trim() } : ({ name: name.trim(), ...(kind === 'character' ? { description, actor_id: actorId ?? null, profile } : { ...facts, supplementary_info: description }),
     visual_style: visualStyle, style, references }), [name, description, facts, visualStyle, style, kind, references, imageBased])
   useEffect(() => {
     if (!open || page !== 'generation' || !showPreview) return
@@ -311,6 +314,7 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
       const saved = JSON.parse(baseline)
       if (imageBased) { setName(saved.name); return }
       setActorId(saved.actor_id ?? undefined)
+      setProfile((saved.profile as Record<string, string>) ?? {})
       setName(saved.name); setDescription(kind === 'character' ? saved.description : saved.supplementary_info)
       setFacts(kind === 'character' ? {} : pickAssetFacts(kind, saved)); setReferences(saved.references ?? [])
       setVisualStyle(saved.visual_style); setStyle(saved.style)
@@ -529,6 +533,11 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
   }
   const settings = <div className="resource-editor-fields">
     <label>{uiText("名称")}<Input ref={nameInput} disabled={busy || generating || analysisBusy || loadFailed} aria-label={uiText("名称")} value={name} onChange={event => setName(event.target.value)} /></label>
+    {assetId && (kind === 'actor' || kind === 'character') && (
+      <Button size="small" onClick={() => setDrawOpen(true)} disabled={busy || generating}>
+        {uiText("抽卡选图")}
+      </Button>
+    )}
     {kind === 'actor' && (
       <Button size="small" onClick={() => setActorAiOpen(true)} disabled={busy || generating || analysisBusy || loadFailed}>
         {uiText("口述生成演员设定")}
@@ -539,6 +548,18 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
       <label>{uiText("关联演员")}<Select allowClear showSearch optionFilterProp="label" disabled={imageBased || busy || generating}
         aria-label={uiText("关联演员")} value={actorId} onChange={setActorId} options={actorOptions}
         placeholder={uiText("选择后，角色出图将以该演员的照片与设定为面部/身材基准")} /></label>
+    )}
+    {kind === 'character' && (
+      <>
+        {([['relations', '人物关系'], ['personality', '角色性格'], ['occupation', '职业'],
+           ['inner_tendency', '内心倾向'], ['hobbies', '兴趣爱好'], ['background', '特殊背景']] as const).map(([key, label]) => (
+          <label key={key}>{label}
+            <Input value={profile[key] ?? ''} disabled={imageBased || busy || generating}
+              aria-label={label} placeholder={uiText("可留空")}
+              onChange={event => setProfile(current => ({ ...current, [key]: event.target.value }))} />
+          </label>
+        ))}
+      </>
     )}
     <label>{kind === 'character' ? uiText("角色设定") : uiText("补充信息")}<Input.TextArea disabled={imageBased || busy || generating || analysisBusy || loadFailed} aria-label={kind === 'character' ? uiText("角色设定") : uiText("补充信息")} rows={4}
       maxLength={8000} value={description} onChange={event => setDescription(event.target.value)} /></label>
@@ -784,6 +805,10 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
       {error && <Alert type="error" message={error} />}{page === 'references' ? referencePicker : generationPanel}
       {Object.entries(tasks).filter(([, task]) => task?.status === 'failed').map(([angle, task]) => <Alert key={angle} type="error" message={`${angleLabel(angle)}：${task?.error}`} />)}
     </AssetGenerationDialog>}
+    {assetId && (kind === 'actor' || kind === 'character') && (
+      <AssetDrawModal open={drawOpen} kind={kind} entityId={assetId} onClose={() => setDrawOpen(false)}
+        onChanged={async () => { if (assetId) await reloadImages(assetId) }} />
+    )}
     {open && <AssetDetailLeaveGuard navigationManaged={draftHost.managed} dirty={dirty} busy={busy || generating} detecting={analysisBusy} canCancelDetection={analysisBusy && !analysisCancelling} cancellingDetection={analysisCancelling} partialSave={false}
       closeRequested={closeRequested} onContinue={() => setCloseRequested(false)} onClose={closeEditor} save={save} cancelDetection={() => analysisCancel.current()} />}
   </>

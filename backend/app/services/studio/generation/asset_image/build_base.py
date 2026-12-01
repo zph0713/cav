@@ -149,13 +149,32 @@ async def resolve_source_options(db, entity_type, asset, options):
         "style": options.style or style, "visual_style": options.visual_style or visual_style})
 
 
+PROFILE_LABELS = (
+    ("relations", "人物关系"), ("personality", "性格"), ("occupation", "职业"),
+    ("inner_tendency", "内心倾向"), ("hobbies", "兴趣爱好"), ("background", "特殊背景"),
+)
+
+
+def _profile_block(asset: Any) -> str:
+    """角色档案的六项结构化设定，拼成提示词里的一段描述。"""
+    profile = getattr(asset, "profile", None)
+    if not isinstance(profile, dict):
+        return ""
+    parts = [f"{label}：{str(profile.get(key)).strip()}"
+             for key, label in PROFILE_LABELS
+             if isinstance(profile.get(key), str) and profile.get(key).strip()]
+    return ("角色档案：" + "；".join(parts) + "。") if parts else ""
+
+
 def _description_with_actor(asset: Any, actor: Any) -> str:
     """角色的提示词 = 演员的面部/身材/气质基准 + 角色在剧中的定义。"""
     base = "" if getattr(asset, "source_character_id", None) and not asset.details_editable else (asset.description or "")
+    profile = _profile_block(asset)
+    tail = "\n".join(filter(None, ["角色在剧中的定义：" + base.strip() if base.strip() else "", profile]))
     if actor is None:
-        return base
+        return tail
     block = _actor_block(actor)
-    return (block + "\n角色在剧中的定义：" + base.strip()) if base.strip() else block
+    return (block + "\n" + tail) if tail else block
 
 
 def _actor_block(actor: Any) -> str:
@@ -203,15 +222,6 @@ async def build_resource_image_base_draft(db, *, entity_type, entity_id, image_i
     if entity_type == "character" and getattr(asset, "actor_id", None):
         from app.models.studio import Actor  # pylint: disable=import-outside-toplevel
         actor = await db.get(Actor, asset.actor_id)
-    if entity_type == "actor":
-        # 演员必须先有基础照片：之后的所有生成都以这张脸和身材为基准
-        from app.services.studio.entity_specs import entity_spec as _spec  # pylint: disable=import-outside-toplevel
-        _actor_spec = _spec("actor")
-        has_photo = await db.scalar(select(_actor_spec.image_model.id).where(
-            getattr(_actor_spec.image_model, _actor_spec.id_field) == entity_id,
-            _actor_spec.image_model.file_id.is_not(None)).limit(1))
-        if has_photo is None:
-            raise HTTPException(409, "请先为演员上传或生成一张基础照片，后续生成会以它为面部与身材基准")
     options = await resolve_source_options(db, entity_type, asset, _resolve_edit_options(options or AssetPromptOptions(), image))
     references = options.references
     if options.mode == "edit" and not image.file_id:

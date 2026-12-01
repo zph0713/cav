@@ -270,8 +270,13 @@ def _graph_t2i(spec: dict, prompt: str, negative: str, w: int, h: int, seed: int
     }
 
 
-def _graph_t2i_recipe(recipe: dict, prompt: str, negative: str, w: int, h: int, seed: int) -> dict:
-    """按配方构建文生图：checkpoint -> (LoRA 链) -> 采样 -> 解码。"""
+def _graph_t2i_recipe(recipe: dict, prompt: str, negative: str, w: int, h: int, seed: int,
+                      init_image: str | None = None, denoise: float = 0.62) -> dict:
+    """按配方构建文生图/图生图：checkpoint -> (LoRA 链) -> 采样 -> 解码。
+
+    传 init_image（ComfyUI 内的图片名）即为图生图：先用 VAE 编码成 latent，
+    再以较低 denoise 重绘，从而保留参考图的面部、身材与服装结构。
+    """
     base = recipe.get("base") or {}
     if base.get("type") != "checkpoint":
         raise ValueError(f"配方 {recipe['id']} 的底模类型暂不支持文生图：{base.get('type')}")
@@ -300,12 +305,18 @@ def _graph_t2i_recipe(recipe: dict, prompt: str, negative: str, w: int, h: int, 
         model_ref, clip_ref = [lk, 0], [lk, 1]
     pos = add({"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": clip_ref}})
     neg = add({"class_type": "CLIPTextEncode", "inputs": {"text": negative, "clip": clip_ref}})
-    latent = add({"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}})
+    if init_image:
+        load = add({"class_type": "LoadImage", "inputs": {"image": init_image}})
+        latent = add({"class_type": "VAEEncode", "inputs": {"pixels": [load, 0], "vae": vae_ref}})
+        strength = float(denoise)
+    else:
+        latent = add({"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}})
+        strength = 1.0
     ks = add({"class_type": "KSampler", "inputs": {
         "model": model_ref, "positive": [pos, 0], "negative": [neg, 0], "latent_image": [latent, 0],
         "seed": seed, "steps": int(sampling.get("steps", 28)), "cfg": float(sampling.get("cfg", 6.0)),
         "sampler_name": sampling.get("sampler", "euler_ancestral"),
-        "scheduler": sampling.get("scheduler", "normal"), "denoise": 1.0}})
+        "scheduler": sampling.get("scheduler", "normal"), "denoise": strength}})
     vd = add({"class_type": "VAEDecode", "inputs": {"samples": [ks, 0], "vae": vae_ref}})
     add({"class_type": "SaveImage", "inputs": {"images": [vd, 0], "filename_prefix": f"gw/img_{seed}"}})
     return g
@@ -478,10 +489,8 @@ def _run_and_fetch(graph: dict, timeout: int = 1800) -> dict:
     raise RuntimeError("生成超时")
 
 
-@app.post("/v1/images/generations")
-def create_image(request: Request, body: dict = Body(...)):
-    """OpenAI Images 兼容（同步返回）。Jellyfish 的 openai 图片链路不接受异步轮询。"""
-    _auth(request)
+def _image_generation_common(body: dict, *, init_image: str | None = None) -> dict:
+    """文生图与图生图共用的执行体：配方 + 采样 + 同步返回 b64。"""
     model = (body.get("model") or "").strip()
     recipe = _recipe_of(model)
     if recipe is None:
@@ -494,11 +503,13 @@ def create_image(request: Request, body: dict = Body(...)):
     w, h = _parse_size(body.get("size"), body.get("aspect_ratio"))
     w, h = _snap64(w), _snap64(h)
     seed = int(body.get("seed") or (int(time.time() * 1000) % 2_147_483_646))
+    denoise = float(body.get("denoise") or body.get("image_strength") or 0.62)
     with GPU:
         _assert_comfy_reachable()
         prompt = (recipe.get("prompt_prefix") or "") + (body.get("prompt") or "")
         neg = body.get("negative_prompt") or recipe.get("negative") or NEG_IMG
-        graph = _graph_t2i_recipe(recipe, prompt, neg, w, h, seed)
+        graph = _graph_t2i_recipe(recipe, prompt, neg, w, h, seed,
+                                  init_image=init_image, denoise=denoise)
         file = _run_and_fetch(graph)
         qs = urllib.parse.urlencode({
             "filename": file["filename"], "subfolder": file.get("subfolder", ""),
@@ -507,6 +518,42 @@ def create_image(request: Request, body: dict = Body(...)):
         raw = urllib.request.urlopen(f"{COMFY}/view?{qs}", timeout=120).read()
     return {"created": int(time.time()),
             "data": [{"b64_json": base64.b64encode(raw).decode("ascii"), "size": [w, h]}]}
+
+
+@app.post("/v1/images/edits")
+def edit_image(request: Request, body: dict = Body(...)):
+    """OpenAI Images Edits 兼容：有参考图就走图生图（Jellyfish 带参考时打这个地址）。"""
+    _auth(request)
+    refs = body.get("images") or body.get("image") or []
+    if isinstance(refs, dict):
+        refs = [refs]
+    first = None
+    for item in refs:
+        candidate = item.get("image_url") if isinstance(item, dict) else item
+        if isinstance(candidate, str) and candidate.strip():
+            first = candidate.strip()
+            break
+    if not first:
+        raise HTTPException(400, "images/edits 需要至少一张参考图")
+    local = _materialize_image(first, f"edit_{int(time.time() * 1000)}")
+    with GPU:
+        _assert_comfy_reachable()
+        name = _upload_to_comfy(local)
+    return _image_generation_common(body, init_image=name)
+
+
+@app.post("/v1/images/generations")
+def create_image(request: Request, body: dict = Body(...)):
+    """OpenAI Images 兼容（同步返回）。带 init_image 时走图生图，否则文生图。"""
+    _auth(request)
+    init = body.get("init_image") or body.get("image")
+    init_name = None
+    if isinstance(init, str) and init.strip():
+        local = _materialize_image(init, f"gen_{int(time.time() * 1000)}")
+        with GPU:
+            _assert_comfy_reachable()
+            init_name = _upload_to_comfy(local)
+    return _image_generation_common(body, init_image=init_name)
 
 
 @app.get("/health")

@@ -59,7 +59,7 @@ export function previewAssetDescription(type: StructuredAssetType, facts: AssetF
 }
 
 /** 按档案区域复用分类字段；弹窗默认展示全部字段与描述预览，未知值允许留空。 */
-export function AssetFactsFields({ type, value, onChange, supplementaryInfo, disabled = false, section = 'all', expandLongFields = false }: {
+export function AssetFactsFields({ type, value, onChange, supplementaryInfo, disabled = false, section = 'all', expandLongFields = false, only }: {
   type: StructuredAssetType
   value: AssetFacts
   onChange: (next: AssetFacts) => void
@@ -67,9 +67,10 @@ export function AssetFactsFields({ type, value, onChange, supplementaryInfo, dis
   disabled?: boolean
   section?: 'all' | 'overview' | 'details'
   expandLongFields?: boolean
+  only?: string[]
 }) {
   const uiText = useUiText()
-  const fields = ASSET_FIELDS[type].filter(({ key }) => section === 'all'
+  const fields = ASSET_FIELDS[type].filter(({ key }) => !only || only.includes(key)).filter(({ key }) => section === 'all'
     || OVERVIEW_FIELDS[type].includes(key) === (section === 'overview'))
   // 详细设定先排列短属性，空间、结构等长描述按字段定义占满一行。
   if (section === 'details') fields.sort((a, b) => a.maxLength - b.maxLength)

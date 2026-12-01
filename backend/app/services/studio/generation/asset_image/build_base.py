@@ -149,6 +149,20 @@ async def resolve_source_options(db, entity_type, asset, options):
         "style": options.style or style, "visual_style": options.visual_style or visual_style})
 
 
+CLOTHING_HINTS = ("穿", "衣", "外套", "夹克", "裙", "衬衫", "制服", "卫衣", "裤", "风衣", "西装", "斗篷", "袍",
+                  "wearing", "jacket", "shirt", "dress", "coat", "uniform")
+
+
+def _with_default_costume(description: str, references: list[Any]) -> str:
+    """没有服装参考、描述里也没写穿着时，补一句日常便装，避免人物裸体或只剩皮肤。"""
+    if any(getattr(reference, "role", None) in {"costume"} for reference in references):
+        return description
+    if any(hint in (description or "") for hint in CLOTHING_HINTS):
+        return description
+    tail = "wearing casual clothes: top, pants, shoes, not nude"
+    return f"{description}\n{tail}" if description else tail
+
+
 PROFILE_LABELS = (
     ("relations", "人物关系"), ("personality", "性格"), ("occupation", "职业"),
     ("inner_tendency", "内心倾向"), ("hobbies", "兴趣爱好"), ("background", "特殊背景"),
@@ -238,9 +252,12 @@ async def build_resource_image_base_draft(db, *, entity_type, entity_id, image_i
         references = [AssetPromptReference.model_validate(value) for value in await _actor_reference_images(db, actor.id)]
     await validate_resource_references(db, entity_type, asset.project_id,
         [reference.model_dump(exclude_none=True) for reference in references])
+    description = _description_with_actor(asset, actor)
+    if entity_type in {"actor", "character"}:
+        description = _with_default_costume(description, references)
     refs, instruction = await resolve_prompt_references(db, references)
     prompt, template_id, template_version, variables = await _build_asset_prompt(
-        db, relation_type=f"{entity_type}_image", name=asset.name, description=_description_with_actor(asset, actor),
+        db, relation_type=f"{entity_type}_image", name=asset.name, description=description,
         tags=getattr(asset, "tags", None), visual_style=options.visual_style or asset.visual_style, style=options.style or asset.style,
         image_row=image, template_id=getattr(asset, "prompt_template_id", None),
         reference_instruction=instruction, options=options,

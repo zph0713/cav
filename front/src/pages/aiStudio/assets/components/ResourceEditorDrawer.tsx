@@ -29,6 +29,17 @@ export type ResourceKind = 'actor' | 'character' | 'scene' | 'prop' | 'costume'
 const angles = [{ value: 'FRONT', label: '正面' }, { value: 'LEFT', label: '侧面' }, { value: 'TOP', label: '俯视' }, { value: 'BACK', label: '背面' }] as const
 type Angle = AssetViewAngle
 const labels: Record<ResourceKind, string> = { actor: '演员', character: '角色', scene: '场景', prop: '道具', costume: '服装' }
+const GENERATION_PRESETS = [
+  { label: '白底全身立绘', display: { framing_instruction: '全身站立，主体完整居中入镜。', background_instruction: '纯白无缝背景。', lighting_instruction: '影棚柔光，均匀无硬阴影。' },
+    additional: '穿着日常便装：内搭、外套、长裤、运动鞋；自然站姿，双手可见，不要裸露。' },
+  { label: '街景全身', display: { framing_instruction: '全身入镜，略低机位，主体占比三分之二。', background_instruction: '城市街道实景，背景轻微虚化。', lighting_instruction: '自然日光，侧逆光。' },
+    additional: '穿着日常便装（上衣、长裤、鞋），自然站立或行走，不要裸露。' },
+  { label: '室内半身', display: { framing_instruction: '半身构图，膝上取景。', background_instruction: '居家室内环境，有家具与窗户。', lighting_instruction: '窗边自然光。' },
+    additional: '穿着家常衣服（毛衣或衬衫加长裤），放松姿态，不要裸露。' },
+  { label: '夜景氛围', display: { framing_instruction: '中景偏全身，人物偏画面右侧。', background_instruction: '夜晚街巷，霓虹与路灯。', lighting_instruction: '低照度侧光，霓虹反光。' },
+    additional: '穿着深色风衣与长裤，表情沉静，不要裸露。' },
+]
+
 const displayFields = [
   ['framing_instruction', '构图'], ['background_instruction', '背景'], ['lighting_instruction', '灯光'],
   ['visible_detail_instruction', '细节强调'], ['negative_prompt', '排除内容'],
@@ -543,7 +554,15 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
         {uiText("口述生成演员设定")}
       </Button>
     )}
-    {kind !== 'character' && <AssetFactsFields section={!assetId ? 'overview' : 'all'} type={kind} disabled={imageBased || busy || generating || analysisBusy || loadFailed} value={facts} onChange={setFacts} supplementaryInfo={description} />}
+    {kind !== 'character' && (
+      <AssetFactsFields section={!assetId ? 'overview' : 'all'} type={kind}
+        only={kind === 'actor' && !assetId ? ['gender', 'age_appearance'] : undefined}
+        disabled={imageBased || busy || generating || analysisBusy || loadFailed} value={facts} onChange={setFacts} supplementaryInfo={description} />
+    )}
+    {kind === 'actor' && !assetId && (
+      <ProjectVisualStyleAndStyleFields disabled={busy || generating} visual_style={visualStyle} style={style} options={options}
+        onChange={next => { setVisualStyle(next.visual_style); setStyle(next.style) }} />
+    )}
     {kind === 'character' && (
       <label>{uiText("关联演员")}<Select allowClear showSearch optionFilterProp="label" disabled={imageBased || busy || generating}
         aria-label={uiText("关联演员")} value={actorId} onChange={setActorId} options={actorOptions}
@@ -695,6 +714,17 @@ export function ResourceEditorDrawer({ open, kind, projectId, assetId, seed, onC
           onChange={event => setEditingGeneration(value => ({ ...value, edit_instruction: event.target.value }))} /></label><label>{uiText("保持内容")}<Input.TextArea aria-label={uiText("保持内容")} value={editingGeneration.preserve_instruction ?? ''}
           onChange={event => setEditingGeneration(value => ({ ...value, preserve_instruction: event.target.value }))} /></label></>}
         {imageBased && <ProjectVisualStyleAndStyleFields layout="horizontal" disabled={generating} visual_style={editingGeneration.visual_style ?? visualStyle} style={editingGeneration.style ?? style} options={options} onChange={next => setEditingGeneration(value => ({ ...value, visual_style: next.visual_style as AssetImagePromptRenderBody['visual_style'], style: next.style as AssetImagePromptRenderBody['style'] }))} />}
+        <label>{uiText("预设")}
+          <Select allowClear placeholder={uiText("选一个预设，自动填好展示设置与附加要求")}
+            aria-label={uiText("预设")} style={{ width: '100%' }}
+            options={GENERATION_PRESETS.map((preset, index) => ({ value: String(index), label: preset.label }))}
+            onChange={value => {
+              if (value === undefined) return
+              const preset = GENERATION_PRESETS[Number(value)]
+              if (!preset) return
+              setEditingGeneration(current => ({ ...current, ...preset.display, additional_instruction: preset.additional }))
+            }} />
+        </label>
         <label>{uiText("本次附加要求")}<Input.TextArea aria-label={uiText("本次附加要求")} value={editingGeneration.additional_instruction ?? ''} rows={3}
           onChange={event => setEditingGeneration(value => ({ ...value, additional_instruction: event.target.value }))} /></label>
         {editingGeneration.mode !== 'edit' && <section className="asset-generation-references">{referenceSection(true)}{imageBased && !editingGeneration.references?.some(reference => !['costume', 'prop', 'style'].includes(reference.role)) && <Alert type="warning" message={uiText("请选择有效主体参考图后生成")} />}</section>}
